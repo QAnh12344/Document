@@ -1,3 +1,11 @@
+unzip camo_step1.zip && cd camo_step1
+conda env create -f environment.yml && conda activate camo
+python camo_order.py --env     # dòng "backend" phải là "xgboost ... on cuda"
+bash run_all.sh                # hoặc: bash run_all.sh --quick để chạy thử
+
+
+
+
 
 import torch
 import torch.nn as nn
