@@ -1,3 +1,13 @@
+conda activate camo
+conda install pandas                       # nếu chưa có
+python pilot_baf.py --selftest             # kiểm tra môi trường, ~2 phút
+kaggle datasets download -d sgpjesus/bank-account-fraud-dataset-neurips-2022 -p data --unzip
+python pilot_baf.py                        # chạy trên data/Base.csv
+
+
+
+
+
 unzip camo_step1.zip && cd camo_step1
 conda env create -f environment.yml && conda activate camo
 python camo_order.py --env     # dòng "backend" phải là "xgboost ... on cuda"
