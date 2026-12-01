@@ -1,3 +1,560 @@
+#!/usr/bin/env python3
+"""
+pilot_baf.py — Pilot tuần 1: hướng "copula (lượng tử) phát hiện gian lận" có khả thi trên BAF không?
+
+Ý tưởng cần kiểm tra: kẻ gian có từng chỉ số trông bình thường nhưng TỔ HỢP chỉ số bất thường;
+một mô hình chỉ học quan hệ giữa các chỉ số (copula) — học từ dữ liệu KHÔNG nhãn — sẽ bắt được.
+Mạch copula lượng tử 8 qubit (4 đặc trưng x 4 mức) không thể biểu diễn nhiều hơn BẢNG XÁC SUẤT
+ĐẦY ĐỦ 256 ô của cùng nhóm đặc trưng. Vì vậy pilot dùng bảng đầy đủ đó làm CẬN TRÊN: nếu bảng đầy
+đủ không bắt được gian lận, mạch lượng tử trên cùng nhóm cũng không.
+
+Bốn kiểm tra (train = tháng 0–5, test = tháng 6–7, như cách chia của BAF):
+  [A] Có tín hiệu tổ hợp không?   GBM depth 1 vs 2/3 + kiểm định copula (dùng lại camo_order.py)
+  [B] Không nhãn: copula vs bộ dò nhìn từng chỉ số (ECOD, Isolation Forest)
+  [C] Ít nhãn (1%, 5%): GBM có / không có điểm copula làm đặc trưng
+  [D] Tấn công khớp phân phối từng chỉ số: kẻ gian ép mỗi chỉ số về phân phối của người thường
+      (giữ nguyên quan hệ giữa các chỉ số) — bộ dò nào còn trụ được?
+
+Dùng (cùng thư mục với camo_order.py):
+  python pilot_baf.py --selftest                       # dữ liệu giả, biết trước đáp án (~3 phút)
+  python pilot_baf.py                                  # tự tìm data/Base.csv, hoặc thử tải bằng kaggle CLI
+  python pilot_baf.py --csv data/Base.csv              # chỉ định file
+  python pilot_baf.py --csv "data/Variant I.csv" --name baf_v1
+  python pilot_baf.py --quick                          # nhanh: ít seed/hoán vị, lấy mẫu con
+
+Tải BAF thủ công (cần tài khoản Kaggle):
+  kaggle datasets download -d sgpjesus/bank-account-fraud-dataset-neurips-2022 -p data --unzip
+  (hoặc tải trên web Kaggle, giải nén, để Base.csv vào data/)
+
+Phụ thuộc: numpy, scipy, scikit-learn, pandas.  (pandas: conda install pandas)
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import warnings
+
+import numpy as np
+from scipy import stats
+from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.spatial.distance import squareform
+from sklearn.ensemble import HistGradientBoostingClassifier, IsolationForest
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import camo_order as co  # noqa: E402
+
+warnings.filterwarnings("ignore")
+try:
+    from joblib import Parallel, delayed
+except ImportError:
+    Parallel = None
+
+LABEL, MONTH = "fraud_bool", "month"
+KAGGLE_SLUG = "sgpjesus/bank-account-fraud-dataset-neurips-2022"
+
+
+# ==========================================================================
+# Data
+# ==========================================================================
+
+def find_or_download(csv, data_dir):
+    if csv:
+        if not os.path.exists(csv):
+            sys.exit(f"[data] {csv} not found")
+        return csv
+    cand = os.path.join(data_dir, "Base.csv")
+    if os.path.exists(cand):
+        return cand
+    print(f"[data] {cand} not found; trying kaggle CLI ...")
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        subprocess.run(["kaggle", "datasets", "download", "-d", KAGGLE_SLUG, "-p", data_dir, "--unzip"],
+                       check=True, timeout=3600)
+    except Exception as e:
+        print(f"[data] kaggle download failed: {e}")
+    if os.path.exists(cand):
+        return cand
+    sys.exit("[data] Could not get BAF. Download it manually:\n"
+             f"  kaggle datasets download -d {KAGGLE_SLUG} -p {data_dir} --unzip\n"
+             f"or from the Kaggle website, then put Base.csv in {data_dir}/ (or pass --csv).")
+
+
+def load_baf(path):
+    try:
+        import pandas as pd
+    except ImportError:
+        sys.exit("pandas is required: conda install pandas  (or pip install pandas)")
+    df = pd.read_csv(path)
+    if LABEL not in df.columns:
+        sys.exit(f"column '{LABEL}' not in {path}; columns: {list(df.columns)[:10]} ...")
+    y = df[LABEL].to_numpy().astype(int)
+    month = df[MONTH].to_numpy().astype(int) if MONTH in df.columns else np.zeros(len(df), int)
+    feats = [c for c in df.columns if c not in (LABEL, MONTH)]
+    cols, names, is_cat = [], [], []
+    for c in feats:
+        s = df[c]
+        if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+            codes, _ = pd.factorize(s.astype(str), sort=True)
+            cols.append(codes.astype(np.float64)); is_cat.append(True)
+        else:
+            cols.append(s.to_numpy().astype(np.float64)); is_cat.append(False)
+        names.append(c)
+    X = np.column_stack(cols)
+    X = np.where(np.isfinite(X), X, np.nan)
+    med = np.nanmedian(X, axis=0)
+    r, c = np.where(np.isnan(X))
+    X[r, c] = med[c]
+    keep = X.std(0) > 0
+    if (~keep).any():
+        print(f"[info] dropped constant: {[n for n, k in zip(names, keep) if not k]}")
+    return X[:, keep], y, month, [n for n, k in zip(names, keep) if k], np.array(is_cat)[keep]
+
+
+def make_synthetic(n=60000, seed=0):
+    """BAF-like toy: 12 features, 8 months; fraud has (almost) normal marginals but a broken
+    dependence inside two feature groups, plus a weak order-1 shift in one feature."""
+    rng = np.random.default_rng(seed)
+    d = 12
+    y = (rng.random(n) < 0.02).astype(int)
+    month = rng.integers(0, 8, n)
+    Z = rng.standard_normal((n, d))
+    # normal users: strong positive dependence (income ~ credit limit), (age ~ tenure ~ balance)
+    Z[:, 1] = 0.8 * Z[:, 0] + 0.6 * Z[:, 1]
+    Z[:, 4] = 0.6 * Z[:, 3] + 0.8 * Z[:, 4]
+    Z[:, 5] = 0.6 * Z[:, 3] + 0.8 * Z[:, 5]
+    f = y == 1
+    nf = f.sum()
+    # fraud: same marginals, reversed / destroyed dependence
+    a = rng.standard_normal(nf)
+    Z[f, 0], Z[f, 1] = a, -0.8 * a + 0.6 * rng.standard_normal(nf)
+    b = rng.standard_normal(nf)
+    Z[f, 3], Z[f, 4], Z[f, 5] = b, rng.standard_normal(nf), -0.6 * b + 0.8 * rng.standard_normal(nf)
+    Z[f, 8] += 0.3
+    X = np.exp(0.5 * Z)  # skewed, money-like marginals
+    names = [f"f{j}" for j in range(d)]
+    return X, y, month, names, np.zeros(d, bool)
+
+
+# ==========================================================================
+# Rank transform, groups, scores
+# ==========================================================================
+
+def ecdf_uniform(X_ref, X, rng):
+    """Randomised ECDF of X under the reference sample X_ref (column-wise) -> (0,1)."""
+    U = np.empty_like(X, dtype=np.float64)
+    m = len(X_ref)
+    for j in range(X.shape[1]):
+        ref = np.sort(X_ref[:, j])
+        lo = np.searchsorted(ref, X[:, j], side="left")
+        hi = np.searchsorted(ref, X[:, j], side="right")
+        U[:, j] = (lo + rng.random(len(X)) * (hi - lo + 1)) / (m + 1)
+    return np.clip(U, 1e-6, 1 - 1e-6)
+
+
+def levels(U, k):
+    return np.minimum((U * k).astype(np.int64), k - 1)
+
+
+def mi_groups(L, k, size, max_rows=200000, rng=None):
+    """Label-free groups of <= size features by pairwise normalised mutual information."""
+    if rng is not None and len(L) > max_rows:
+        L = L[rng.choice(len(L), max_rows, replace=False)]
+    d = L.shape[1]
+    nmi = np.zeros((d, d))
+    H = np.array([stats.entropy(np.bincount(L[:, j], minlength=k) + 1e-12) for j in range(d)])
+    for i in range(d):
+        for j in range(i + 1, d):
+            joint = np.bincount(L[:, i] * k + L[:, j], minlength=k * k).astype(float) + 1e-12
+            hij = stats.entropy(joint)
+            mi = max(H[i] + H[j] - hij, 0.0)
+            nmi[i, j] = nmi[j, i] = mi / max(1e-12, min(H[i], H[j]))
+    D = 1 - nmi
+    np.fill_diagonal(D, 0)
+    Zl = linkage(squareform(D, checks=False), method="average")
+    lab = fcluster(Zl, t=int(np.ceil(d / size)), criterion="maxclust")
+    groups = []
+    for g in np.unique(lab):
+        mem = sorted(np.where(lab == g)[0], key=lambda j: -nmi[j].sum())
+        for s in range(0, len(mem), size):
+            groups.append([int(v) for v in mem[s:s + size]])
+    return groups, nmi
+
+
+class GroupCopula:
+    """Exact discrete copula table per feature group (k^|g| cells) with Laplace smoothing.
+    This is the most expressive model any circuit on the same qubits/groups could represent."""
+
+    def __init__(self, groups, k, alpha=0.5):
+        self.groups, self.k, self.alpha = groups, k, alpha
+
+    def _codes(self, L, g):
+        c = np.zeros(len(L), dtype=np.int64)
+        for j in g:
+            c = c * self.k + L[:, j]
+        return c
+
+    def fit(self, L):
+        self.logp = []
+        for g in self.groups:
+            m = self.k ** len(g)
+            cnt = np.bincount(self._codes(L, g), minlength=m).astype(float)
+            p = (cnt + self.alpha) / (cnt.sum() + self.alpha * m)
+            self.logp.append(np.log(p) + len(g) * np.log(self.k))  # log copula density (uniform marginals)
+        return self
+
+    def score_groups(self, L):  # anomaly = -log copula density, one column per group
+        return np.column_stack([-lp[self._codes(L, g)] for g, lp in zip(self.groups, self.logp)])
+
+
+class PairCopula:
+    """Pseudo-likelihood from all pairwise k x k copula tables (dependence of order 2 only)."""
+
+    def __init__(self, k, alpha=0.5):
+        self.k, self.alpha = k, alpha
+
+    def fit(self, L):
+        d, k = L.shape[1], self.k
+        self.pairs = [(i, j) for i in range(d) for j in range(i + 1, d)]
+        self.lp = []
+        for i, j in self.pairs:
+            cnt = np.bincount(L[:, i] * k + L[:, j], minlength=k * k).astype(float)
+            p = (cnt + self.alpha) / (cnt.sum() + self.alpha * k * k)
+            self.lp.append(np.log(p) + 2 * np.log(k))
+        return self
+
+    def score(self, L):
+        s = np.zeros(len(L))
+        for (i, j), lp in zip(self.pairs, self.lp):
+            s -= lp[L[:, i] * self.k + L[:, j]]
+        return s / len(self.pairs)
+
+
+class GaussCopula:
+    def fit(self, U):
+        Z = stats.norm.ppf(U)
+        R = np.corrcoef(Z, rowvar=False)
+        R = 0.99 * R + 0.01 * np.eye(len(R))
+        self.A = np.linalg.inv(R) - np.eye(len(R))
+        self.logdet = np.linalg.slogdet(R)[1]
+        return self
+
+    def score(self, U):
+        Z = stats.norm.ppf(U)
+        return 0.5 * np.einsum("ni,ij,nj->n", Z, self.A, Z) + 0.5 * self.logdet
+
+
+def ecod_score(U):
+    """ECOD (Li et al. 2022) re-implemented on ECDF values: tail probabilities per feature."""
+    left, right = -np.log(U), -np.log(1 - U)
+    skew = stats.skew(stats.norm.ppf(U), axis=0)
+    auto = np.where(skew < 0, left, right)
+    return np.maximum.reduce([left.sum(1), right.sum(1), auto.sum(1)])
+
+
+# ==========================================================================
+# Metrics
+# ==========================================================================
+
+def recall_at_fpr(y, s, fpr=0.05):
+    thr = np.quantile(s[y == 0], 1 - fpr)
+    return float((s[y == 1] > thr).mean())
+
+
+def metrics(y, s):
+    return {"auroc": float(roc_auc_score(y, s)), "auprc": float(average_precision_score(y, s)),
+            "rec@5fpr": recall_at_fpr(y, s)}
+
+
+# ==========================================================================
+# Experiments
+# ==========================================================================
+
+def unsupervised_scores(Xtr, Xte, args, rng):
+    """Fit every detector on ALL training-month rows (labels unused); score both splits."""
+    ref = Xtr if len(Xtr) <= args.ref_n else Xtr[rng.choice(len(Xtr), args.ref_n, replace=False)]
+    Utr, Ute = ecdf_uniform(ref, Xtr, rng), ecdf_uniform(ref, Xte, rng)
+    Ltr, Lte = levels(Utr, args.levels), levels(Ute, args.levels)
+    groups, nmi = mi_groups(Ltr, args.levels, args.group_size, rng=rng)
+    gc = GroupCopula(groups, args.levels).fit(Ltr)
+    pc = PairCopula(args.levels).fit(Ltr)
+    gs = GaussCopula().fit(Utr)
+    fit_rows = Xtr if len(Xtr) <= 200000 else Xtr[rng.choice(len(Xtr), 200000, replace=False)]
+    iso = IsolationForest(n_estimators=200, max_samples=256, random_state=0, n_jobs=-1).fit(fit_rows)
+
+    def all_scores(X, U, L):
+        G = gc.score_groups(L)
+        return {"ECOD (per-feature tails)": ecod_score(U),
+                "IsolationForest": -iso.score_samples(X),
+                "Gaussian copula": gs.score(U),
+                "Pairwise copula": pc.score(L),
+                "Group copula (exact table)": G.sum(1)}, G
+
+    Str, Gtr = all_scores(Xtr, Utr, Ltr)
+    Ste, Gte = all_scores(Xte, Ute, Lte)
+    model = {"ref": ref, "gc": gc, "pc": pc, "gs": gs, "iso": iso, "groups": groups}
+    return Str, Ste, Gtr, Gte, model
+
+
+MARGINAL = ["ECOD (per-feature tails)", "IsolationForest"]
+COPULA = ["Gaussian copula", "Pairwise copula", "Group copula (exact table)"]
+
+
+def score_with(model, X, args, rng):
+    U = ecdf_uniform(model["ref"], X, rng)
+    L = levels(U, args.levels)
+    G = model["gc"].score_groups(L)
+    return {"ECOD (per-feature tails)": ecod_score(U), "IsolationForest": -model["iso"].score_samples(X),
+            "Gaussian copula": model["gs"].score(U), "Pairwise copula": model["pc"].score(L),
+            "Group copula (exact table)": G.sum(1)}
+
+
+def marginal_matching_attack(Xtr, ytr, Xte, yte, rng):
+    """Each fraud feature is pushed to the BENIGN training marginal by quantile mapping, keeping the
+    fraudster's own ranks (so the dependence among its features is preserved)."""
+    Xa = Xte.copy()
+    f = np.where(yte == 1)[0]
+    ben = Xtr[ytr == 0]
+    for j in range(Xte.shape[1]):
+        v = Xte[f, j]
+        order = np.lexsort((rng.random(len(v)), v))
+        q = np.empty(len(v))
+        q[order] = (np.arange(len(v)) + 0.5) / len(v)
+        Xa[f, j] = np.quantile(ben[:, j], q, method="nearest")
+    return Xa
+
+
+def _gbm(seed):
+    return HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, max_leaf_nodes=31,
+                                          min_samples_leaf=20, l2_regularization=1.0,
+                                          early_stopping=False, class_weight="balanced", random_state=seed)
+
+
+def _fewshot_one(Ftr_sets, Fte_sets, ytr, yte, r, s):
+    rng = np.random.default_rng(1000 + s)
+    idx = co._strat_subsample(ytr, int(round(r * len(ytr))), rng)
+    if ytr[idx].sum() < 5:
+        return None
+    out = {}
+    for name in Ftr_sets:
+        m = _gbm(s).fit(Ftr_sets[name][idx], ytr[idx])
+        out[name] = metrics(yte, m.predict_proba(Fte_sets[name])[:, 1])
+    return out
+
+
+def fewshot(Xtr, Xte, ytr, yte, Str, Ste, Gtr, Gte, ratios, n_seeds, n_jobs):
+    m_tr = np.column_stack([Str[k] for k in MARGINAL])
+    m_te = np.column_stack([Ste[k] for k in MARGINAL])
+    c_tr = np.column_stack([Str[k] for k in COPULA] + [Gtr])
+    c_te = np.column_stack([Ste[k] for k in COPULA] + [Gte])
+    sets_tr = {"GBM raw": Xtr, "GBM raw + marginal scores": np.hstack([Xtr, m_tr]),
+               "GBM raw + copula scores": np.hstack([Xtr, c_tr]),
+               "GBM raw + both": np.hstack([Xtr, m_tr, c_tr])}
+    sets_te = {"GBM raw": Xte, "GBM raw + marginal scores": np.hstack([Xte, m_te]),
+               "GBM raw + copula scores": np.hstack([Xte, c_te]),
+               "GBM raw + both": np.hstack([Xte, m_te, c_te])}
+    res = {}
+    for r in ratios:
+        t = time.time()
+        if Parallel is not None and n_jobs > 1:
+            outs = Parallel(n_jobs=min(n_jobs, n_seeds))(
+                delayed(_fewshot_one)(sets_tr, sets_te, ytr, yte, r, s) for s in range(n_seeds))
+        else:
+            outs = [_fewshot_one(sets_tr, sets_te, ytr, yte, r, s) for s in range(n_seeds)]
+        outs = [o for o in outs if o is not None]
+        block = {}
+        for name in sets_tr:
+            v = {k: np.array([o[name][k] for o in outs]) for k in ("auroc", "auprc", "rec@5fpr")}
+            block[name] = {k: float(a.mean()) for k, a in v.items()}
+            block[name].update({k + "_se": float(a.std() / np.sqrt(max(1, len(a)))) for k, a in v.items()})
+            block[name]["n_seeds"] = len(outs)
+        res[str(r)] = block
+        print(f"    {r*100:g}% labels: {len(outs)} seeds ({time.time()-t:.0f}s)")
+    return res
+
+
+# ==========================================================================
+# Verdict
+# ==========================================================================
+
+def verdict(R):
+    A, B, C, D = R["A"], R["B_test"], R["C"], R["D_attack"]
+    op, cp = A["order_profile"], A["copula"]
+
+    def sig_gain(g):
+        return g["auroc"] > 0.005 and g["auroc"] > 2 * g["auroc_std"] / np.sqrt(5)
+
+    dep = {"gbm_gain": sig_gain(op["gain_d2_vs_d1"]) or sig_gain(op["gain_d3_vs_d1"]),
+           "copula_auc": np.isfinite(cp["z_auroc"]) and cp["z_auroc"] >= 3 and cp["copula_auroc_excess"] >= 0.02,
+           "pairwise": np.isfinite(cp["z_corr"]) and cp["z_corr"] >= 3,
+           "triple": np.isfinite(cp["z_triple"]) and cp["z_triple"] >= 3}
+    has_dep = any(dep.values())
+
+    best_m = max(MARGINAL, key=lambda k: B[k]["auroc"])
+    best_c = max(COPULA, key=lambda k: B[k]["auroc"])
+    unsup_win = B[best_c]["auroc"] - B[best_m]["auroc"] > 0.01
+
+    low = min(C, key=float)
+    c = C[low]
+    base, marg, cop = c["GBM raw"], c["GBM raw + marginal scores"], c["GBM raw + copula scores"]
+
+    def beats(a, b, key):
+        return a[key] - b[key] > 2 * np.hypot(a[key + "_se"], b[key + "_se"])
+    few_win = (beats(cop, base, "auprc") or beats(cop, base, "rec@5fpr")) and cop["auprc"] >= marg["auprc"]
+
+    att_m = max(D[k]["auroc"] for k in MARGINAL)
+    att_c = max(D[k]["auroc"] for k in COPULA)
+    attack_win = att_c - att_m > 0.02
+
+    L = [f"[A] Tín hiệu tổ hợp: gain d2-d1 {op['gain_d2_vs_d1']['auroc']:+.4f}, d3-d1 {op['gain_d3_vs_d1']['auroc']:+.4f}; "
+         f"copula z {cp['z_auroc']:.1f}, cặp z {cp['z_corr']:.1f}, bộ ba z {cp['z_triple']:.1f} -> {'CÓ' if has_dep else 'KHÔNG'}",
+         f"[B] Không nhãn (test): copula tốt nhất {B[best_c]['auroc']:.4f} [{best_c}] vs nhìn-từng-chỉ-số "
+         f"{B[best_m]['auroc']:.4f} [{best_m}] -> {'copula THẮNG' if unsup_win else 'copula không thắng'}",
+         f"[C] {float(low)*100:g}% nhãn: AUPRC raw {base['auprc']:.4f} | +marginal {marg['auprc']:.4f} | +copula {cop['auprc']:.4f}; "
+         f"Rec@5%FPR raw {base['rec@5fpr']:.3f} | +copula {cop['rec@5fpr']:.3f} -> {'copula GIÚP rõ' if few_win else 'không giúp rõ'}",
+         f"[D] Sau tấn công khớp phân phối: nhìn-từng-chỉ-số {att_m:.4f} vs copula {att_c:.4f} -> "
+         f"{'copula TRỤ được, bộ còn lại sụp' if attack_win else 'không khác biệt rõ'}"]
+    if has_dep and (unsup_win or few_win):
+        v = "ĐI TIẾP (mạnh): BAF có tín hiệu tổ hợp và copula khai thác được. Làm tiếp mạch copula lượng tử."
+    elif has_dep and attack_win:
+        v = ("ĐI TIẾP (yếu): có tín hiệu tổ hợp, copula vững trước tấn công nhưng trên dữ liệu sạch chưa hơn. "
+             "Bài sẽ dựa vào luận điểm độ vững; cân nhắc thêm DGraph-Fin.")
+    elif has_dep:
+        v = "CÂN NHẮC: có tín hiệu tổ hợp nhưng copula (kể cả bảng đầy đủ) không khai thác được. Thử group-size/levels khác hoặc dataset khác."
+    else:
+        v = "DỪNG / ĐỔI DATASET: BAF không có tín hiệu tổ hợp rõ — gian lận lộ ở từng chỉ số."
+    return L + ["=> " + v]
+
+
+# ==========================================================================
+
+def run(X, y, month, names, args, label):
+    t0 = time.time()
+    rng = np.random.default_rng(args.seed)
+    tr, te = month <= args.train_last_month, month > args.train_last_month
+    if te.sum() == 0 or y[te].sum() == 0:
+        sys.exit("[data] empty test split; check --train-last-month")
+    Xtr, ytr, Xte, yte = X[tr], y[tr], X[te], y[te]
+    print(f"\n[info] {label}: train {len(ytr)} rows ({ytr.mean()*100:.2f}% fraud), "
+          f"test {len(yte)} rows ({yte.mean()*100:.2f}% fraud), d={X.shape[1]}")
+    backend = co.Backend(args.backend, args.n_jobs)
+    print(f"[info] backend: {backend.info}")
+    R = {"name": label, "n_train": int(len(ytr)), "n_test": int(len(yte)), "features": names,
+         "args": {k: v for k, v in vars(args).items()}}
+
+    print("[A] combination signal (train months, subsample)")
+    idx = co._strat_subsample(ytr, min(len(ytr), args.a_max_n), rng)
+    R["A"] = {"order_profile": co.order_profile(Xtr[idx], ytr[idx], backend, seed=args.seed),
+              "copula": co.copula_test(Xtr[idx], ytr[idx], backend, n_perm=args.n_perm, seed=args.seed,
+                                       max_n=args.copula_max_n, names=np.arange(X.shape[1]),
+                                       perm_auc_max=args.perm_auc_max)}
+
+    print("[B] unsupervised detectors (fit on train months without labels)")
+    Str, Ste, Gtr, Gte, model = unsupervised_scores(Xtr, Xte, args, rng)
+    R["groups"] = [[names[j] for j in g] for g in model["groups"]]
+    R["B_test"] = {k: metrics(yte, v) for k, v in Ste.items()}
+
+    print("[C] few-shot GBM with / without copula scores")
+    R["C"] = fewshot(Xtr, Xte, ytr, yte, Str, Ste, Gtr, Gte,
+                     tuple(float(r) for r in args.ratios.split(",")), args.seeds, backend.n_jobs)
+
+    print("[D] marginal-matching attack on test fraud")
+    Xa = marginal_matching_attack(Xtr, ytr, Xte, yte, rng)
+    Sa = score_with(model, Xa, args, rng)
+    R["D_attack"] = {k: metrics(yte, v) for k, v in Sa.items()}
+    R["verdict"] = verdict(R)
+    R["runtime_sec"] = round(time.time() - t0, 1)
+
+    # ---- print
+    print("\n" + "=" * 80)
+    print(f"{label}   groups (label-free): {R['groups']}")
+    print("=" * 80)
+    print(f"{'detector':<30}{'clean AUROC':>12}{'AUPRC':>9}{'Rec@5%FPR':>11}{'| attacked AUROC':>17}")
+    for k in MARGINAL + COPULA:
+        b, d = R["B_test"][k], R["D_attack"][k]
+        print(f"{k:<30}{b['auroc']:>12.4f}{b['auprc']:>9.4f}{b['rec@5fpr']:>11.3f}{d['auroc']:>17.4f}")
+    for r, block in R["C"].items():
+        print(f"\n  few-shot {float(r)*100:g}% labels (test months; mean ± SE)")
+        for n, v in block.items():
+            print(f"    {n:<28} AUPRC {v['auprc']:.4f} ± {v['auprc_se']:.4f}   Rec@5%FPR {v['rec@5fpr']:.3f} ± {v['rec@5fpr_se']:.3f}"
+                  f"   AUROC {v['auroc']:.4f}")
+    print("\n[Kết luận]")
+    for line in R["verdict"]:
+        print("  " + line)
+    B = R["B_test"]
+    low = min(R["C"], key=float)
+    c = R["C"][low]
+    print(f"\n=== TÓM TẮT {label} (chép khối này) ===")
+    print(f"A gain d2/d3 {R['A']['order_profile']['gain_d2_vs_d1']['auroc']:+.3f}/{R['A']['order_profile']['gain_d3_vs_d1']['auroc']:+.3f}"
+          f" | copula z {R['A']['copula']['z_auroc']:.1f} pair z {R['A']['copula']['z_corr']:.1f} triple z {R['A']['copula']['z_triple']:.1f}")
+    print("B AUROC " + " | ".join(f"{k.split(' (')[0]} {B[k]['auroc']:.3f}" for k in MARGINAL + COPULA))
+    print(f"C {float(low)*100:g}% AUPRC raw {c['GBM raw']['auprc']:.4f} +marg {c['GBM raw + marginal scores']['auprc']:.4f}"
+          f" +cop {c['GBM raw + copula scores']['auprc']:.4f} +both {c['GBM raw + both']['auprc']:.4f}")
+    print("D attacked AUROC " + " | ".join(f"{k.split(' (')[0]} {R['D_attack'][k]['auroc']:.3f}" for k in MARGINAL + COPULA))
+    print("KL: " + R["verdict"][-1].replace("=> ", "").split(":")[0])
+
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, f"{label}_pilot.json"), "w") as f:
+        json.dump(R, f, indent=2, ensure_ascii=False, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
+    print(f"\n[info] saved {args.out}/{label}_pilot.json ({R['runtime_sec']} s)")
+    return R
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--csv", help="BAF csv (Base.csv or a Variant). Default: data/Base.csv or kaggle download")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--name")
+    ap.add_argument("--data-dir", default="data")
+    ap.add_argument("--out", default="results")
+    ap.add_argument("--train-last-month", type=int, default=5, help="train = months <= this, test = later")
+    ap.add_argument("--levels", type=int, default=4, help="levels per feature (4 = 2 qubits)")
+    ap.add_argument("--group-size", type=int, default=4, help="features per group (4x2 = 8 qubits)")
+    ap.add_argument("--ref-n", type=int, default=300000, help="reference rows for the ECDF")
+    ap.add_argument("--a-max-n", type=int, default=200000, help="subsample for check A")
+    ap.add_argument("--copula-max-n", type=int, default=100000)
+    ap.add_argument("--n-perm", type=int, default=50)
+    ap.add_argument("--perm-auc-max", type=int, default=15)
+    ap.add_argument("--ratios", default="0.01,0.05")
+    ap.add_argument("--seeds", type=int, default=10)
+    ap.add_argument("--backend", default="auto", choices=["auto", "xgb", "xgb-gpu", "xgb-cpu", "sklearn"])
+    ap.add_argument("--n-jobs", type=int, default=-1)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--quick", action="store_true")
+    args = ap.parse_args()
+    if args.quick:
+        args.n_perm, args.perm_auc_max, args.seeds = 20, 5, 5
+        args.a_max_n, args.copula_max_n = 60000, 40000
+
+    if args.selftest:
+        args.out = os.path.join(args.out, "selftest")
+        args.n_perm, args.perm_auc_max, args.seeds = 15, 5, 4
+        X, y, month, names, _ = make_synthetic(seed=args.seed)
+        R = run(X, y, month, names, args, "synthetic_baf")
+        B, D = R["B_test"], R["D_attack"]
+        ok = (B["Group copula (exact table)"]["auroc"] > B["ECOD (per-feature tails)"]["auroc"] + 0.05
+              and D["Group copula (exact table)"]["auroc"] > D["ECOD (per-feature tails)"]["auroc"] + 0.05
+              and "ĐI TIẾP" in R["verdict"][-1])
+        print(f"\n[selftest] {'PASS' if ok else 'FAIL — send the log'}")
+        sys.exit(0 if ok else 1)
+
+    path = find_or_download(args.csv, args.data_dir)
+    X, y, month, names, _ = load_baf(path)
+    label = args.name or ("baf_" + os.path.splitext(os.path.basename(path))[0].lower().replace(" ", "_"))
+    run(X, y, month, names, args, label)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
 conda activate camo
 conda install pandas                       # nếu chưa có
 python pilot_baf.py --selftest             # kiểm tra môi trường, ~2 phút
