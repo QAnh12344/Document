@@ -1,3 +1,205 @@
+python qnested_adaptive.py --kappa-scale 0.5      # ~1 phút
+python qnested_adaptive.py --kappa-scale 1.0
+
+
+
+
+
+#!/usr/bin/env python3
+"""
+qnested_adaptive.py — Baseline cổ điển MẠNH NHẤT: MLMC thích nghi (theo tinh thần Giles & Haji-Ali,
+SIAM/ASA JUQ 2019), so với hai thuật toán lượng tử của tuần 1 trên cùng mô hình và cùng cách đếm.
+
+MLMC thích nghi: ở level l, mỗi kịch bản x lấy mẫu tầng trong theo các đợt n = n0, 2n0, 4n0, ...
+và DỪNG SỚM khi đã phân loại chắc chắn  |S/n - c| >= kappa_l * sqrt(c(1-c)/n),  hoặc khi chạm trần N_l = n0 2^l.
+  kappa_l = s * sqrt(2 ln(4 N_l))  (s = --kappa-scale; với s = 1 xác suất phân loại sai mỗi đợt ~ 1/N_l).
+  Nên chạy vài giá trị s (0.5, 0.75, 1) và lấy cái RẺ NHẤT cho cổ điển, để so sánh không thiên vị lượng tử.
+Kịch bản xa ngưỡng dừng rất sớm, chỉ kịch bản sát ngưỡng mới tốn mẫu: chi phí kỳ vọng ~ 2^(l/2),
+phương sai ~ 2^(-l/2), bias ~ 2^-l  =>  chi phí tổng ~ eps^-2 (log eps)^2.
+Fine và coarse của level l dùng CHUNG một chuỗi mẫu (coarse = trần N_{l-1}, kappa_{l-1}), nên
+E[fine_l - coarse_l] lồng đúng (telescoping). E[Delta_l], V_l và chi phí kỳ vọng ước lượng bằng mô phỏng.
+
+Dùng (cùng thư mục với qnested_week1.py):
+  python qnested_adaptive.py --quick
+  python qnested_adaptive.py
+"""
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qnested_week1 as w1  # noqa: E402
+
+
+KAPPA_SCALE = 1.0
+
+
+def kappa(N):
+    return KAPPA_SCALE * np.sqrt(2 * np.log(4 * N))
+
+
+class AdaptiveLevels:
+    def __init__(self, grid, model, n0, Lmax, n_sim, seed, log=print):
+        x, w, a = grid
+        self.c = model.c
+        self.eta = float(np.dot(w, a > model.c))
+        self.n0, self.Lmax = n0, Lmax
+        rng = np.random.default_rng(seed)
+        sd = np.sqrt(self.c * (1 - self.c))
+        self.EF0 = None
+        self.mD, self.seD, self.V, self.C = [], [], [], []
+        for l in range(Lmax + 1):
+            t = time.time()
+            Nf = n0 * 2 ** l
+            Nc = n0 * 2 ** (l - 1) if l > 0 else None
+            kf = kappa(Nf)
+            kc = kappa(Nc) if Nc else None
+            idx = rng.choice(len(w), n_sim, p=w)
+            al = a[idx]
+            n = np.full(n_sim, n0, dtype=np.int64)
+            S = rng.binomial(n0, al).astype(np.int64)
+            dec_f = np.full(n_sim, -1, dtype=np.int8)      # -1 = undecided
+            dec_c = np.full(n_sim, -1, dtype=np.int8)
+            used = np.full(n_sim, n0, dtype=np.int64)
+            cur = n0
+            while True:
+                gap = np.abs(S / cur - self.c)
+                # fine path
+                und_f = dec_f < 0
+                stop_f = und_f & ((gap >= kf * sd / np.sqrt(cur)) | (cur >= Nf))
+                dec_f[stop_f] = (S[stop_f] > self.c * cur).astype(np.int8)
+                if Nc:
+                    und_c = dec_c < 0
+                    stop_c = und_c & ((gap >= kc * sd / np.sqrt(cur)) | (cur >= Nc))
+                    dec_c[stop_c] = (S[stop_c] > self.c * cur).astype(np.int8)
+                active = (dec_f < 0) | ((dec_c < 0) if Nc else False)
+                if not active.any():
+                    break
+                inc = rng.binomial(cur, al[active])          # next batch doubles n
+                S[active] += inc
+                used[active] = 2 * cur
+                cur *= 2
+            Ff = dec_f.astype(float)
+            if l == 0:
+                D = Ff
+                self.EF0 = float(D.mean())
+            else:
+                D = Ff - dec_c.astype(float)
+            self.mD.append(float(D.mean()))
+            self.seD.append(float(D.std() / np.sqrt(n_sim)))
+            self.V.append(float(D.var()))
+            self.C.append(float(used.mean()) + 1)            # +1 for the outer sample
+            log(f"    level {l:2d}: cap {Nf:8d}  E[cost] {self.C[-1]:9.1f}  E[Delta] {self.mD[-1]:+.2e} "
+                f"(± {self.seD[-1]:.1e})  V {self.V[-1]:.2e}  ({time.time()-t:.1f}s)")
+        self.means = np.cumsum(self.mD)                       # estimated E[F_l] by telescoping
+
+    def cost(self, eps):
+        best = (np.inf, None, None)
+        for L in range(2, self.Lmax + 1):
+            # Giles' bias rule (alpha = 1) with a floor at the simulation noise of E[Delta_L]
+            bias = max(abs(self.mD[L]), abs(self.mD[L - 1]) / 2, 2 * self.seD[L])
+            if bias > eps / np.sqrt(2):
+                continue
+            tau = eps ** 2 / 2
+            s = sum(np.sqrt(self.V[l] * self.C[l]) for l in range(L + 1))
+            N = [max(1, int(np.ceil(s * np.sqrt(self.V[l] / self.C[l]) / tau))) for l in range(L + 1)]
+            cst = sum(Nl * Cl for Nl, Cl in zip(N, self.C))
+            if cst < best[0]:
+                best = (cst, None, L)
+        return best
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--pd", type=float, default=0.02)
+    ap.add_argument("--rho", type=float, default=0.2)
+    ap.add_argument("--eta", type=float, default=0.05)
+    ap.add_argument("--eps-max", type=float, default=1e-2)
+    ap.add_argument("--eps-min", type=float, default=None)
+    ap.add_argument("--n-eps", type=int, default=None)
+    ap.add_argument("--n0", type=int, default=4)
+    ap.add_argument("--La", type=int, default=None, help="max adaptive level")
+    ap.add_argument("--n-sim", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--kappa-scale", type=float, default=1.0,
+                    help="multiplies kappa_l; smaller = more aggressive early stopping (try 0.5-1)")
+    args = ap.parse_args()
+    global KAPPA_SCALE
+    KAPPA_SCALE = args.kappa_scale
+    if args.eps_min is None:
+        args.eps_min = 1e-4 if args.quick else 5e-5
+    if args.n_eps is None:
+        args.n_eps = 8 if args.quick else 10
+    if args.La is None:
+        args.La = 16 if args.quick else 20
+    if args.n_sim is None:
+        args.n_sim = 1_000_000 if args.quick else 4_000_000
+    G0, Gd, Lq = (2048, 8192, 8) if args.quick else (4096, 32768, 10)
+
+    t0 = time.time()
+    model = w1.Vasicek(args.pd, args.rho, args.eta)
+    grid = w1.build_grid(model, G0, Gd, 0.25)
+    print(f"[model] c={model.c:.4f}, eta(grid)={np.dot(grid[1], grid[2] > model.c):.6f}")
+    print("[quantum] levels (same as week 1)")
+    QL = w1.QuantumLevels(grid, model, 4, Lq, 3, 0.0, log=lambda *a: None)
+    print("[classical adaptive MLMC] simulating levels")
+    AL = AdaptiveLevels(grid, model, args.n0, args.La, args.n_sim, args.seed)
+    print("[classical non-adaptive MLMC]")
+    CL = w1.ClassicalLevels(grid, model, 2, 23 if not args.quick else 20, 300_000, args.seed, log=lambda *a: None)
+
+    eps_list = np.geomspace(args.eps_max, args.eps_min, args.n_eps)
+    rows = []
+    print(f"\n{'eps':>9}{'Q-MLMC':>12}{'Q-naive':>12}{'C-adaptive':>12}{'C-MLMC':>12}   adaptive/Q-naive")
+    for eps in eps_list:
+        q = w1.cost_qmlmc(QL, eps, 5)[0]
+        qn = w1.cost_qnaive(QL, eps, 5)[0]
+        ca = AL.cost(eps)[0]
+        cm = CL.cost_mlmc(eps)[0]
+        rows.append((eps, q, qn, ca, cm))
+        print(f"{eps:9.2e}{q:12.3e}{qn:12.3e}{ca:12.3e}{cm:12.3e}   {ca/qn:10.1f}x")
+    E = np.array(rows)
+    nlast = max(5, len(E) // 2 + 1)
+    names = ["Q-MLMC", "Q-naive", "C-adaptive", "C-MLMC"]
+    theory = {"Q-MLMC": "1.25", "Q-naive": "1.5", "C-adaptive": "2 (+log^2)", "C-MLMC": "2.5"}
+    sl = {}
+    print(f"\nĐộ dốc chi phí ~ eps^-s (khớp {nlast} eps nhỏ nhất)")
+    for j, nm in enumerate(names):
+        s, se = w1.fit_slope(E[:, 0], E[:, j + 1], last=nlast)
+        sl[nm] = (s, se)
+        print(f"  {nm:<11} s = {s:.2f} ± {se:.2f}   (lý thuyết {theory[nm]})")
+    best_q = np.minimum(E[:, 1], E[:, 2])
+    ratio = E[:, 3] / best_q
+    cross = [e for e, r in zip(E[:, 0], ratio) if np.isfinite(r) and r > 1]
+    ok = sl["C-adaptive"][0] > max(sl["Q-MLMC"][0], sl["Q-naive"][0]) + 0.3
+    print("\n=== TÓM TẮT (chép khối này) ===")
+    print("slopes " + " | ".join(f"{k} {v[0]:.2f}±{v[1]:.2f}" for k, v in sl.items()))
+    fin = np.where(np.isfinite(E[:, 3]))[0]
+    if len(fin) < len(E):
+        print("(MLMC thích nghi không đạt được eps nhỏ nhất vì nhiễu mô phỏng của E[Delta]; tăng --n-sim/--La nếu cần)")
+    j = fin[-1]
+    print(f"at eps={E[j,0]:.1e}: C-adaptive {E[j,3]:.2e} vs best quantum {best_q[j]:.2e} "
+          f"-> classical/quantum = {ratio[j]:.1f}x")
+    print(f"lượng tử (tốt nhất) rẻ hơn MLMC thích nghi từ eps <= {max(cross):.1e}" if cross
+          else "lượng tử CHƯA rẻ hơn MLMC thích nghi trong dải eps này")
+    print("KL: " + ("ĐẠT — lượng tử vẫn dốc thấp hơn rõ so với baseline cổ điển mạnh nhất."
+                    if ok else "CẦN XEM LẠI — khoảng cách độ dốc với MLMC thích nghi < 0.3."))
+    print(f"(thời gian {time.time()-t0:.0f}s)")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
 #!/usr/bin/env python3
 """
 qnested_week1.py — Phép thử tuần 1 cho bài "Ước lượng lượng tử cho VaR/ES lồng nhau".
