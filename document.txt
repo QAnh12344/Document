@@ -1,5 +1,612 @@
 #!/usr/bin/env python3
 """
+qnested_week1.py — Phép thử tuần 1 cho bài "Ước lượng lượng tử cho VaR/ES lồng nhau".
+
+Câu hỏi: để ước lượng xác suất tổn thất lớn LỒNG NHAU  eta = P( E[Y|X] > c )  với sai số eps,
+thuật toán lượng tử "quantum-inside-quantum MLMC" (QAE ở tầng trong + MLMC lượng tử ở tầng ngoài)
+có chi phí tăng như eps^-1.5 như lý thuyết dự đoán không, và có tốt hơn các phương pháp cổ điển không?
+
+Mô hình thử (có đáp án chính xác): Vasicek một nhân tố.
+  X ~ N(0,1)                          nhân tố kinh tế (tầng ngoài)
+  Y | X ~ Bernoulli(L(X))             một khoản vay có vỡ nợ không (tầng trong)
+  L(x) = Phi((Phi^-1(PD) - sqrt(rho) x) / sqrt(1-rho))   tỷ lệ vỡ nợ có điều kiện
+  eta  = P(L(X) > c)
+
+Phương pháp so sánh (cùng cách đếm: 1 lần gọi oracle = 1 mẫu cổ điển hoặc 1 lần áp dụng A, A^dagger):
+  [Q-MLMC]  quantum-inside-quantum MLMC       lý thuyết: eps^-1.25 (nhờ dịch pha ngẫu nhiên, xem dưới)
+  [Q-naive] QAE trong + QAE ngoài, 1 tầng     lý thuyết: eps^-1.5
+  [C-MLMC]  MLMC cổ điển (Giles–Haji-Ali, antithetic, không thích nghi)   lý thuyết: eps^-2.5
+  [C-nested] nested Monte Carlo (Gordy–Juneja)                            lý thuyết: eps^-3
+
+QAE dùng DỊCH PHA NGẪU NHIÊN (cổng pha trên thanh ghi điều khiển, trừ lại bằng cổ điển): sai số so
+ngưỡng trở thành phản đối xứng quanh ngưỡng, nên bias của mỗi tầng chỉ cỡ (sai số)^2 = O(4^-l) thay vì
+O(2^-l) và không còn dao động theo lưới QAE. Đây là điểm mấu chốt cho tốc độ eps^-1.25.
+
+Thuật toán lượng tử được GIẢ LẬP CHÍNH XÁC, không gần đúng: phân phối kết quả của QAE chuẩn có công
+thức đóng, trung vị của r lần chạy tính bằng thống kê thứ tự, và biên độ tầng ngoài đúng bằng
+sum_x p(x) q(x). Nhờ vậy tính được ĐÚNG kỳ vọng và phương sai của bộ ước lượng (không có nhiễu lấy mẫu)
+và đếm đúng số lần gọi oracle. Công thức QAE được kiểm tra bằng mô phỏng QPE trực tiếp (--selftest).
+
+Dùng:
+  python qnested_week1.py --selftest      # kiểm tra công thức (vài giây)
+  python qnested_week1.py --quick         # chạy nhanh (~1-3 phút CPU)
+  python qnested_week1.py                 # chạy đầy đủ (~10-30 phút CPU; --gpu nếu có cupy)
+Phụ thuộc: numpy, scipy (tuỳ chọn cupy cho --gpu).
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+from scipy import special, stats
+
+XP = np  # array module for the heavy kernel (numpy or cupy)
+
+
+# ==========================================================================
+# Model
+# ==========================================================================
+
+class Vasicek:
+    def __init__(self, pd=0.02, rho=0.2, eta=0.05):
+        self.pd, self.rho = pd, rho
+        self.xc = stats.norm.ppf(eta)            # L(x) > c  <=>  x < xc  (L decreasing in x)
+        self.c = float(self.L(np.array([self.xc]))[0])
+        self.eta_exact = eta
+
+    def L(self, x):
+        return stats.norm.cdf((stats.norm.ppf(self.pd) - np.sqrt(self.rho) * x) / np.sqrt(1 - self.rho))
+
+
+def build_grid(model, G0, Gd, wx):
+    """Outer scenario grid: G0 equal-probability cells over R plus Gd uniform cells in a window
+    of half-width wx around the threshold scenario xc (so that L(x) is resolved far below the
+    finest inner precision). Ground truth eta_grid is computed on the SAME grid, so every method
+    is compared with the exact answer of the discretised problem."""
+    e0 = stats.norm.ppf(np.linspace(0, 1, G0 + 1)[1:-1])
+    ed = np.linspace(model.xc - wx, model.xc + wx, Gd + 1)
+    edges = np.unique(np.r_[-np.inf, e0, ed, np.inf])
+    cdf = stats.norm.cdf(edges)
+    w = np.diff(cdf)
+    lo, hi = edges[:-1], edges[1:]
+    lo_f = np.where(np.isfinite(lo), lo, hi - 1.0)
+    hi_f = np.where(np.isfinite(hi), hi, lo + 1.0)
+    x = 0.5 * (lo_f + hi_f)
+    keep = w > 0
+    x, w = x[keep], w[keep] / w[keep].sum()
+    a = model.L(x)
+    # never put a grid point exactly on the threshold
+    return x, w, a
+
+
+# ==========================================================================
+# Canonical quantum amplitude estimation (Brassard–Høyer–Mosca–Tapp), exact laws
+# ==========================================================================
+
+def qae_single_pmf(a, M):
+    """P(y) for y = 0..M-1 for canonical QAE with M = 2^m evaluation points on amplitude a.
+    Estimate is sin^2(pi y / M). Returned folded onto j = 0..M/2 (y and M-y give the same estimate)."""
+    theta = np.arcsin(np.sqrt(a)) / np.pi
+    y = np.arange(M)
+
+    def fejer(d):
+        s = np.sin(np.pi * d)
+        num = np.sin(np.pi * M * d)
+        out = np.empty_like(d)
+        small = np.abs(s) < 1e-14
+        out[~small] = (num[~small] / s[~small]) ** 2 / M ** 2
+        out[small] = 1.0
+        return out
+
+    p = 0.5 * (fejer(y / M - theta) + fejer(y / M + theta))
+    p = p / p.sum()
+    if M == 1:
+        return np.array([0.0]), np.array([1.0])
+    half = M // 2
+    j = np.arange(half + 1)
+    pj = p[:half + 1].copy()
+    pj[1:half] += p[M - j[1:half]]
+    vals = np.sin(np.pi * j / M) ** 2
+    return vals, pj
+
+
+def median_law(vals, pmf, r):
+    """Exact law of the median of r i.i.d. copies (r odd) of a discrete estimate with sorted vals."""
+    if r == 1:
+        return vals, pmf
+    F = np.clip(np.cumsum(pmf), 0, 1)
+    G = stats.binom.sf((r - 1) // 2, r, F)        # P(median <= v_j) = P(#{<= v_j} >= (r+1)/2)
+    g = np.diff(np.r_[0.0, G])
+    return vals, np.clip(g, 0, None)
+
+
+_STATS_CACHE = {}
+
+
+def outer_stats(p, k, r_out, D=8):
+    """Mean and variance of the median of r_out canonical QAE runs (M = 2^k) on amplitude p, each run
+    with a random phase shift phi uniform on D points of [0, 1/M); estimate sin^2(pi fold(y/M - phi))."""
+    key = (round(float(p), 15), k, r_out)
+    if key not in _STATS_CACHE:
+        M = 2 ** k
+        D = D if k <= 16 else max(1, D >> (k - 16))     # memory cap; lattice bias ~1/M^2 is negligible here
+        theta = np.arcsin(np.sqrt(min(max(p, 0.0), 1.0))) / np.pi
+        y = np.arange(M)[:, None] / M
+        phi = ((np.arange(D) + 0.5) / D / M)[None, :]
+
+        def fej(d):
+            s_ = np.sin(np.pi * d)
+            num = np.sin(np.pi * M * d)
+            out = np.ones_like(d)
+            ok = np.abs(s_) > 1e-14
+            out[ok] = (num[ok] / s_[ok]) ** 2 / M ** 2
+            return out
+        P = 0.5 * (fej(y - theta - phi) + fej(y + theta - phi)) / D
+        t = np.mod(y - phi, 1.0)
+        th_hat = np.minimum(t, 1 - t)
+        v = np.sin(np.pi * th_hat).ravel() ** 2
+        pm = P.ravel() / P.sum()
+        o = np.argsort(v, kind="stable")
+        vv, pp = median_law(v[o], pm[o], r_out)
+        m_ = float(np.dot(vv, pp))
+        _STATS_CACHE[key] = (m_, float(np.dot((vv - m_) ** 2, pp)))
+    return _STATS_CACHE[key]
+
+
+def qae_cost(k):
+    """Oracle applications of one canonical QAE run with M = 2^k: (M-1) controlled Grover steps,
+    each = 1 A + 1 A^dagger, plus the initial A."""
+    return 2 * (2 ** k) - 1
+
+
+def flag_prob(a, m, c, chunk=128):
+    """P(flag = 1) for one canonical-QAE run with M = 2^m, with a RANDOM PHASE SHIFT phi ~ U[0, 1/M)
+    (phase gates on the control register shift the Grover eigenphases +-theta to phi +- theta; phi is
+    subtracted classically). The estimate theta_hat = fold(y/M - phi) then has the shift-invariant
+    density M*Fejer(t -+ theta), so the flag theta_hat > theta_c (theta_c = arcsin(sqrt c)/pi) has
+        P1(theta) = M * int_{theta_c}^{1-theta_c} Fejer_M(t - theta) dt
+                  = 1 - 2 theta_c - sum_{k=1}^{M-1} (1 - k/M)/(pi k) [sin 2pi k(theta+theta_c) + sin 2pi k(theta_c-theta)].
+    P1(theta_c + u) + P1(theta_c - u) = 1 (up to the far end), so the comparison error is antisymmetric
+    around the threshold: no lattice-dependent bias."""
+    M = 2 ** m
+    tc = np.arcsin(np.sqrt(c)) / np.pi
+    theta = np.arcsin(np.sqrt(a)) / np.pi
+    k = XP.arange(1, M, dtype=XP.float64)
+    coef = (1 - k / M) / (np.pi * k)
+    out = np.empty(len(a))
+    for i in range(0, len(a), chunk):
+        th = XP.asarray(theta[i:i + chunk])[:, None]
+        s_ = XP.sin(2 * np.pi * k[None, :] * (th + tc)) + XP.sin(2 * np.pi * k[None, :] * (tc - th))
+        tot = 1 - 2 * tc - (s_ * coef[None, :]).sum(1)
+        out[i:i + chunk] = XP.asnumpy(tot) if XP is not np else tot
+    return np.clip(out, 0.0, 1.0)
+
+
+# ==========================================================================
+# Methods
+# ==========================================================================
+
+class QuantumLevels:
+    """Level l of the quantum nested estimator: inner canonical QAE with m_l = m0 + l bits,
+    median of r_l runs, compared with c. q_l(x) = P(flag = 1 | x)."""
+
+    def __init__(self, grid, model, m0, Lmax, r0, r_slope, log=print):
+        x, w, a = grid
+        self.w, self.c = w, model.c
+        self.eta = float(np.dot(w, a > model.c))
+        self.m = [m0 + l for l in range(Lmax + 1)]
+        self.r = [r0 + 2 * int(np.floor(r_slope * l)) for l in range(Lmax + 1)]
+        self.q = []
+        for l in range(Lmax + 1):
+            t = time.time()
+            P1 = flag_prob(a, self.m[l], model.c)
+            self.q.append(stats.binom.sf((self.r[l] - 1) // 2, self.r[l], P1))
+            log(f"    level {l}: m={self.m[l]:2d} (M={2**self.m[l]}), r={self.r[l]}, "
+                f"bias {np.dot(w, self.q[l]) - self.eta:+.2e}  ({time.time()-t:.1f}s)")
+        self.Lmax = Lmax
+
+    def sampler_cost(self, l, coarse=True):
+        c = 1 + self.r[l] * qae_cost(self.m[l])
+        if coarse and l > 0:
+            c += self.r[l - 1] * qae_cost(self.m[l - 1])
+        return c
+
+    def amplitudes(self, l):
+        """Level 0: [(p0, +1)]; level l>0: [(p_plus, +1), (p_minus, -1)] with E[Delta_l] = p+ - p-."""
+        w, q = self.w, self.q
+        if l == 0:
+            return [(float(np.dot(w, q[0])), +1)]
+        return [(float(np.dot(w, q[l] * (1 - q[l - 1]))), +1),
+                (float(np.dot(w, (1 - q[l]) * q[l - 1])), -1)]
+
+
+def greedy_alloc(est, trunc_bias, eps2, r_out, kmax=22):
+    """est: list of (p, sign, sampler_cost). Choose QAE sizes M_e = 2^k_e. Shape from the Lagrange
+    optimum of  min sum sc_e M_e  s.t.  sum p_e / M_e^2 <= tau  (M_e ~ (p_e / sc_e)^(1/3)), scaled by a
+    common factor; then remove any doubling that is not needed. MSE is computed EXACTLY (bias of every
+    QAE estimate + truncation bias, plus variances). Returns (cost, mse) or (inf, None)."""
+    shape = np.array([max(p, 1e-12) / sc for p, _, sc in est]) ** (1 / 3)
+    shape = shape / shape.max()
+
+    def mse_of(kk):
+        b, v = trunc_bias, 0.0
+        for (p, s, _), ke in zip(est, kk):
+            m, var = outer_stats(p, ke, r_out)
+            b += s * (m - p)
+            v += var
+        return b * b + v
+
+    def cost_of(kk):
+        return sum(r_out * qae_cost(ke) * sc for (_, _, sc), ke in zip(est, kk))
+
+    best = (np.inf, None, None)
+    pmax = max(p for p, _, _ in est)
+    top0 = int(np.clip(np.floor(np.log2(np.pi * np.sqrt(max(pmax, 1e-12)) / np.sqrt(eps2))) - 3, 0, kmax))
+    for top in range(top0, kmax + 1):
+        for off in (0.0, 0.5):
+            kk = [int(np.clip(np.round(top + off + np.log2(sh)), 0, kmax)) for sh in shape]
+            mm = mse_of(kk)
+            if mm <= eps2:
+                c = cost_of(kk)
+                if c < best[0]:
+                    best = (c, mm, kk)
+        if best[2] is not None and top > max(best[2]) + 2:
+            break
+    if best[2] is None:
+        return np.inf, None
+    kk = list(best[2])
+    improved = True
+    while improved:                                   # local refinement: drop unneeded doublings
+        improved = False
+        order = np.argsort([-r_out * qae_cost(ke) * sc for (_, _, sc), ke in zip(est, kk)])
+        for i in order:
+            if kk[i] == 0:
+                continue
+            t = kk.copy()
+            t[i] -= 1
+            mm = mse_of(t)
+            if mm <= eps2:
+                kk, improved = t, True
+                break
+    return cost_of(kk), mse_of(kk)
+
+
+def bias_estimate(means, L, alpha=1.0):
+    """Practical truncation-bias estimate (Giles' rule): max(|m_L - m_{L-1}|, |m_{L-1} - m_{L-2}| / 2^alpha)
+    / (2^alpha - 1), with each method's own bias order alpha (quantum 2, classical 1). Choosing the depth from the EXACT bias would let a
+    method exploit accidental lattice cancellations at a coarse level, which no real run can know."""
+    if L < 2:
+        return np.inf
+    r = 2.0 ** alpha
+    return max(abs(means[L] - means[L - 1]), abs(means[L - 1] - means[L - 2]) / r) / (r - 1)
+
+
+def cost_qmlmc(QL, eps, r_out):
+    best = (np.inf, None, None)
+    means = [float(np.dot(QL.w, ql)) for ql in QL.q]
+    for L in range(QL.Lmax + 1):
+        tb = means[L] - QL.eta
+        if bias_estimate(means, L, 2.0) > eps / np.sqrt(2) or abs(tb) >= eps:
+            continue
+        est = []
+        for l in range(L + 1):
+            sc = QL.sampler_cost(l)
+            est += [(p, s, sc) for p, s in QL.amplitudes(l)]
+        c, mse = greedy_alloc(est, tb, eps ** 2, r_out)
+        if c < best[0]:
+            best = (c, mse, L)
+    return best
+
+
+def cost_qnaive(QL, eps, r_out):
+    best = (np.inf, None, None)
+    means = [float(np.dot(QL.w, ql)) for ql in QL.q]
+    for l in range(QL.Lmax + 1):
+        p = means[l]
+        tb = p - QL.eta
+        if bias_estimate(means, l, 2.0) > eps / np.sqrt(2) or abs(tb) >= eps:
+            continue
+        c, mse = greedy_alloc([(p, +1, QL.sampler_cost(l, coarse=False))], tb, eps ** 2, r_out)
+        if c < best[0]:
+            best = (c, mse, l)
+    return best
+
+
+class ClassicalLevels:
+    """Inner Monte Carlo with n = n0 2^l Bernoulli samples; antithetic MLMC differences
+    Delta_l = 1{S/n > c} - (1{S1/(n/2) > c} + 1{S2/(n/2) > c})/2  (Giles & Haji-Ali)."""
+
+    def __init__(self, grid, model, n0, Lmax, n_sim, seed, log=print):
+        x, w, a = grid
+        self.w, self.a, self.c = w, a, model.c
+        self.eta = float(np.dot(w, a > model.c))
+        self.n = [n0 * 2 ** l for l in range(Lmax + 1)]
+        self.mean = [float(np.dot(w, stats.binom.sf(np.floor(model.c * n), n, a))) for n in self.n]
+        rng = np.random.default_rng(seed)
+        self.V = [self.mean[0] * (1 - self.mean[0])]
+        self.chk = []
+        for l in range(1, Lmax + 1):
+            idx = rng.choice(len(w), n_sim, p=w)
+            al, h = a[idx], self.n[l] // 2
+            S1, S2 = rng.binomial(h, al), rng.binomial(h, al)
+            d = ((S1 + S2) > self.c * self.n[l]).astype(float) \
+                - 0.5 * ((S1 > self.c * h).astype(float) + (S2 > self.c * h).astype(float))
+            self.V.append(float(d.var()))
+            exact = self.mean[l] - self.mean[l - 1]
+            self.chk.append(abs(d.mean() - exact) / (d.std() / np.sqrt(n_sim) + 1e-300))
+            log(f"    level {l}: n={self.n[l]:6d}  E[Delta] {exact:+.2e}  V {self.V[-1]:.2e}  "
+                f"bias {self.mean[l]-self.eta:+.2e}")
+        self.Lmax = Lmax
+
+    def cost_mlmc(self, eps):
+        best = (np.inf, None, None)
+        for L in range(self.Lmax + 1):
+            tb = self.mean[L] - self.eta
+            tau = eps ** 2 - tb ** 2
+            if tau <= 0 or bias_estimate(self.mean, L) > eps / np.sqrt(2):
+                continue
+            C = [self.n[l] + 1 for l in range(L + 1)]
+            s = sum(np.sqrt(self.V[l] * C[l]) for l in range(L + 1))
+            N = [max(1, int(np.ceil(s * np.sqrt(self.V[l] / C[l]) / tau))) for l in range(L + 1)]
+            cost = sum(Nl * Cl for Nl, Cl in zip(N, C))
+            mse = tb ** 2 + sum(self.V[l] / N[l] for l in range(L + 1))
+            if cost < best[0]:
+                best = (cost, mse, L)
+        return best
+
+    def cost_nested(self, eps, jmax=24):
+        best = (np.inf, None, None)
+        if not hasattr(self, "_pn"):
+            self._pn = [float(np.dot(self.w, stats.binom.sf(np.floor(self.c * 2 ** j), 2 ** j, self.a)))
+                        for j in range(jmax + 1)]
+        for j in range(jmax + 1):
+            n = 2 ** j
+            p = self._pn[j]
+            tb = p - self.eta
+            tau = eps ** 2 - tb ** 2
+            if tau <= 0 or bias_estimate(self._pn, j) > eps / np.sqrt(2):
+                continue
+            N = int(np.ceil(p * (1 - p) / tau))
+            cost = N * (n + 1)
+            if cost < best[0]:
+                best = (cost, tb ** 2 + p * (1 - p) / N, n)
+        return best
+
+
+# ==========================================================================
+# Self-test: closed-form QAE law vs direct QPE simulation
+# ==========================================================================
+
+def qpe_direct_pmf(a, M):
+    """Direct simulation of canonical QAE (QPE on the 2-dim Grover rotation) — independent check."""
+    th = np.arcsin(np.sqrt(a))
+    Q = np.array([[np.cos(2 * th), -np.sin(2 * th)], [np.sin(2 * th), np.cos(2 * th)]])
+    psi = np.array([np.sqrt(1 - a), np.sqrt(a)])
+    states = np.zeros((M, 2))
+    v = psi.copy()
+    for j in range(M):
+        states[j] = v
+        v = Q @ v
+    amp = np.fft.fft(states, axis=0) / M          # sum_j e^{-2 pi i j y / M} Q^j psi / M
+    return (np.abs(amp) ** 2).sum(1)
+
+
+def selftest():
+    ok = True
+    rng = np.random.default_rng(0)
+    for M in (8, 32, 128):
+        for a in rng.uniform(0.001, 0.999, 5):
+            direct = qpe_direct_pmf(a, M)
+            vals, pj = qae_single_pmf(a, M)
+            half = M // 2
+            fold = direct[:half + 1].copy()
+            fold[1:half] += direct[M - np.arange(1, half)]
+            err = np.abs(fold - pj).max()
+            ok &= err < 1e-10
+    print(f"[selftest] closed-form QAE law == direct QPE simulation: {'PASS' if ok else 'FAIL'}")
+    # flag probability (random phase shift) vs brute force over a fine phi grid
+    ok2 = True
+    for m in (3, 5, 7):
+        M = 2 ** m
+        a = rng.uniform(0.01, 0.3, 6)
+        c = 0.07
+        tc = np.arcsin(np.sqrt(c)) / np.pi
+        fp = flag_prob(a, m, c)
+        y = np.arange(M)[:, None] / M
+        phis = ((np.arange(4000) + 0.5) / 4000 / M)[None, :]
+        for ai, f in zip(a, fp):
+            th = np.arcsin(np.sqrt(ai)) / np.pi
+            d1, d2 = y - th - phis, y + th - phis
+            fe = lambda d: np.where(np.abs(np.sin(np.pi * d)) > 1e-14,
+                                    np.sin(np.pi * M * d) ** 2 / (M ** 2 * np.sin(np.pi * d) ** 2 + 1e-300), 1.0)
+            P = 0.5 * (fe(d1) + fe(d2))
+            t = np.mod(y - phis, 1.0)
+            flag = np.minimum(t, 1 - t) > tc
+            bf = (P * flag).sum(0).mean()
+            ok2 &= abs(bf - f) < 2e-4
+    print(f"[selftest] closed-form flag probability (random phase shift) == brute force: {'PASS' if ok2 else 'FAIL'}")
+    # antisymmetry around the threshold
+    m = 8
+    tc = np.arcsin(np.sqrt(0.07)) / np.pi
+    u = np.linspace(-5, 5, 11) / 2 ** m
+    aa = np.sin(np.pi * (tc + u)) ** 2
+    P1 = flag_prob(aa, m, 0.07)
+    asym = np.abs(P1 + P1[::-1] - 1).max()
+    print(f"[selftest] antisymmetry |P1(tc+u)+P1(tc-u)-1| max = {asym:.1e} (should be ~0)")
+    ok2 &= asym < 5e-3          # residual = smooth far-end Fejer tail, O(1/M)
+    # median law sanity: variance of median-of-3 decays ~ 1/M^2, single run ~ 1/M (heavy tails)
+    As = rng.uniform(0.05, 0.3, 40)                 # average over amplitudes (fixed a oscillates with M)
+    ks = [6, 8, 10, 12]
+
+    def mse(a, k, r):
+        m, v = outer_stats(a, k, r)
+        return v + (m - a) ** 2
+    vs1 = [np.mean([mse(a, k, 1) for a in As]) for k in ks]
+    vs3 = [np.mean([mse(a, k, 3) for a in As]) for k in ks]
+    s1 = np.polyfit(ks, np.log2(vs1), 1)[0]
+    s3 = np.polyfit(ks, np.log2(vs3), 1)[0]
+    print(f"[selftest] QAE variance vs M: single run slope {s1:.2f} (heavy tails, ~ -1), "
+          f"median of 3 slope {s3:.2f} (~ -2)")
+    ok3 = s3 < -1.7
+    return ok and ok2 and ok3
+
+
+# ==========================================================================
+# Main
+# ==========================================================================
+
+def fit_slope(eps, cost, last=None):
+    e, c = np.asarray(eps), np.asarray(cost, dtype=float)
+    keep = np.isfinite(c)
+    e, c = e[keep], c[keep]
+    if last:
+        e, c = e[-last:], c[-last:]
+    if len(e) < 3:
+        return np.nan, np.nan
+    X = np.log(1 / e)
+    A = np.vstack([X, np.ones_like(X)]).T
+    coef, res, *_ = np.linalg.lstsq(A, np.log(c), rcond=None)
+    resid = np.log(c) - A @ coef
+    se = np.sqrt(resid @ resid / max(1, len(X) - 2) / ((X - X.mean()) ** 2).sum())
+    return float(coef[0]), float(se)
+
+
+def main():
+    global XP
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--gpu", action="store_true", help="use cupy for the heavy QAE kernel")
+    ap.add_argument("--pd", type=float, default=0.02)
+    ap.add_argument("--rho", type=float, default=0.2)
+    ap.add_argument("--eta", type=float, default=0.05, help="true P(L > c); sets the threshold c")
+    ap.add_argument("--eps-min", type=float, default=None)
+    ap.add_argument("--eps-max", type=float, default=1e-2)
+    ap.add_argument("--n-eps", type=int, default=None)
+    ap.add_argument("--G0", type=int, default=4096)
+    ap.add_argument("--Gd", type=int, default=32768)
+    ap.add_argument("--wx", type=float, default=0.25)
+    ap.add_argument("--m0", type=int, default=4, help="inner QAE bits at level 0")
+    ap.add_argument("--Lq", type=int, default=10, help="max quantum level (inner bits m0+L)")
+    ap.add_argument("--r0", type=int, default=3, help="inner median runs at level 0 (odd)")
+    ap.add_argument("--r-slope", type=float, default=0.0, help="inner runs r_l = r0 + 2 floor(r_slope l)")
+    ap.add_argument("--r-out", type=int, default=5, help="outer median runs (odd); >=5 keeps the error ~ sqrt(p)/M for small p")
+    ap.add_argument("--n0", type=int, default=2, help="classical inner samples at level 0")
+    ap.add_argument("--Lc", type=int, default=23, help="max classical MLMC level")
+    ap.add_argument("--n-sim", type=int, default=1_000_000)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", default="results_qnested")
+    args = ap.parse_args()
+
+    if args.selftest:
+        sys.exit(0 if selftest() else 1)
+    if args.quick:
+        args.G0, args.Gd, args.Lq, args.n_sim = 2048, 8192, 8, 300_000
+    if args.eps_min is None:
+        args.eps_min = 3e-5 if args.quick else 3e-6
+    if args.n_eps is None:
+        args.n_eps = 10 if args.quick else 14
+    if args.gpu:
+        try:
+            import cupy
+            XP = cupy
+            XP.asnumpy = cupy.asnumpy
+            print("[info] using cupy for the QAE kernel")
+        except ImportError:
+            print("[info] cupy not found; using numpy")
+
+    t0 = time.time()
+    if not selftest():
+        sys.exit("[selftest] FAILED — send the log")
+    model = Vasicek(args.pd, args.rho, args.eta)
+    grid = build_grid(model, args.G0, args.Gd, args.wx)
+    print(f"\n[model] Vasicek PD={args.pd}, rho={args.rho}; threshold c={model.c:.5f}; exact eta={model.eta_exact}")
+    print(f"[grid] {len(grid[0])} outer cells; eta on grid = {np.dot(grid[1], grid[2] > model.c):.6f}")
+
+    print("[quantum] building inner-QAE flag laws per level")
+    QL = QuantumLevels(grid, model, args.m0, args.Lq, args.r0, args.r_slope)
+    print("[classical] building MLMC levels")
+    CL = ClassicalLevels(grid, model, args.n0, args.Lc, args.n_sim, args.seed)
+
+    eps_list = np.geomspace(args.eps_max, args.eps_min, args.n_eps)
+    rows = []
+    print(f"\n{'eps':>9}{'Q-MLMC':>12}{'Q-naive':>12}{'C-MLMC':>12}{'C-nested':>12}   levels(Q,C)")
+    for eps in eps_list:
+        q = cost_qmlmc(QL, eps, args.r_out)
+        qn = cost_qnaive(QL, eps, args.r_out)
+        cm = CL.cost_mlmc(eps)
+        cn = CL.cost_nested(eps)
+        rows.append({"eps": float(eps), "Q-MLMC": q[0], "Q-naive": qn[0], "C-MLMC": cm[0], "C-nested": cn[0],
+                     "rmse_Q": None if q[1] is None else float(np.sqrt(q[1])), "L_Q": q[2], "L_C": cm[2]})
+        print(f"{eps:9.2e}{q[0]:12.3e}{qn[0]:12.3e}{cm[0]:12.3e}{cn[0]:12.3e}   ({q[2]},{cm[2]})")
+
+    # With the random phase shift the inner comparison error is antisymmetric, so the level bias is
+    # O(err^2) = O(4^-l) (alpha = 2), variance O(2^-l) (beta = 1), cost O(2^l) (gamma = 1):
+    #   Q-MLMC  eps^-(1 + (gamma - beta/2)/alpha) = eps^-1.25 ;  Q-naive eps^-1.5
+    # Classical inner Monte Carlo: alpha = 1, beta = 1/2 (antithetic) -> eps^-2.5 ; nested MC eps^-3.
+    theory = {"Q-MLMC": 1.25, "Q-naive": 1.5, "C-MLMC": 2.5, "C-nested": 3.0}
+    lo_hi = {"Q-MLMC": (1.1, 1.45), "Q-naive": (1.35, 1.75), "C-MLMC": (2.2, 2.8), "C-nested": (2.7, 3.3)}
+    nlast = max(5, args.n_eps // 2 + 1)
+    print(f"\nĐộ dốc chi phí ~ eps^-s  (khớp trên {nlast} giá trị eps nhỏ nhất)")
+    slopes = {}
+    for k in theory:
+        s, se = fit_slope(eps_list, [r[k] for r in rows], last=nlast)
+        slopes[k] = (s, se)
+        lo, hi = lo_hi[k]
+        print(f"  {k:<9} s = {s:.2f} ± {se:.2f}   (lý thuyết {theory[k]:.1f}; chấp nhận [{lo}, {hi}]) "
+              f"{'OK' if lo <= s <= hi else 'LỆCH'}")
+
+    sq = slopes["Q-MLMC"][0]
+    ok_ref = all(lo_hi[k][0] <= slopes[k][0] <= lo_hi[k][1] for k in ("C-MLMC", "C-nested"))
+    last = rows[-1]
+    ratio = last["C-MLMC"] / last["Q-MLMC"]
+    cross = [r["eps"] for r in rows if r["Q-MLMC"] < r["C-MLMC"]]
+    if not ok_ref:
+        verdict = "CẦN XEM LẠI: baseline cổ điển không ra độ dốc lý thuyết — kiểm tra lưới/tham số trước khi kết luận."
+    elif sq <= 1.45:
+        verdict = (f"ĐẠT: Q-MLMC có độ dốc {sq:.2f} (lý thuyết 1.25), tốt hơn hẳn MLMC cổ điển ({slopes['C-MLMC'][0]:.2f}). "
+                   f"Làm tiếp tuần 2 (mạch ~25 qubit) và viết chứng minh.")
+    elif sq < 1.8:
+        verdict = (f"CẦN XEM LẠI: Q-MLMC dốc {sq:.2f} (lý thuyết 1.25) — vẫn dưới 2 nên vẫn hơn cổ điển, nhưng lệch lý thuyết; "
+                   f"thử dải eps rộng hơn hoặc --r-slope nhỏ hơn.")
+    else:
+        verdict = f"DỪNG/SỬA: Q-MLMC dốc {sq:.2f} >= 1.8 — không hơn cổ điển thích nghi (eps^-2); xem lại thuật toán."
+    print("\n=== TÓM TẮT (chép khối này) ===")
+    print(f"model PD={args.pd} rho={args.rho} eta={args.eta} c={model.c:.4f} | eps {args.eps_max:g}..{args.eps_min:g}")
+    print("slopes " + " | ".join(f"{k} {slopes[k][0]:.2f}±{slopes[k][1]:.2f}" for k in theory))
+    print(f"at eps={last['eps']:.1e}: cost Q-MLMC {last['Q-MLMC']:.2e}, C-MLMC {last['C-MLMC']:.2e}, "
+          f"C-nested {last['C-nested']:.2e}  (C-MLMC/Q-MLMC = {ratio:.1f}x)")
+    print(f"Q-MLMC rẻ hơn C-MLMC từ eps <= {max(cross):.1e}" if cross else "Q-MLMC chưa rẻ hơn C-MLMC trong dải eps này")
+    print(f"Q-MLMC/Q-naive tại eps nhỏ nhất = {last['Q-MLMC']/last['Q-naive']:.1f}x "
+          f"(>1: hằng số của MLMC còn lớn, Q-naive rẻ hơn trong dải này)")
+    print("Lưu ý: chưa có MLMC cổ điển THÍCH NGHI (eps^-2 log^2) — baseline mạnh nhất, thêm ở bước sau.")
+    print(f"KL: {verdict}")
+    print(f"(thời gian {time.time()-t0:.0f}s)")
+
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, "week1.json"), "w") as f:
+        json.dump({"args": vars(args), "rows": rows, "slopes": slopes, "verdict": verdict,
+                   "c": model.c, "classical_mean_check_z": CL.chk}, f, indent=2, default=float)
+    print(f"[info] saved {args.out}/week1.json")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+
+#!/usr/bin/env python3
+"""
 qnested_week2_circuit.py — Phép thử tuần 2: chạy MẠCH LƯỢNG TỬ THẬT (mô phỏng statevector từng cổng)
 của bộ lấy mẫu lồng nhau, rồi so với công thức của bộ giả lập tuần 1.
 
