@@ -1,5 +1,367 @@
 #!/usr/bin/env python3
 """
+qnested_week2_circuit.py — Phép thử tuần 2: chạy MẠCH LƯỢNG TỬ THẬT (mô phỏng statevector từng cổng)
+của bộ lấy mẫu lồng nhau, rồi so với công thức của bộ giả lập tuần 1.
+
+Mạch (một lần gọi "bộ lấy mẫu" của tầng ngoài):
+  X   (n_x qubit)  nhân tố kinh tế Vasicek, nạp bằng cây Grover–Rudolph (các RY điều khiển nhiều qubit)
+  với mỗi lần chạy i = 1..r:
+     O_i (1 qubit)    A_x: RY(2 arcsin sqrt L(x)) điều khiển theo X  ->  biên độ vỡ nợ có điều kiện L(x)
+     P_i (m qubit)    QAE chuẩn: H, các Q_x^(2^j) có điều khiển (Q_x = -A_x S0 A_x^dag S_chi, dựng TỪNG CỔNG),
+                      dịch pha ngẫu nhiên phi_i (cổng pha trên thanh ghi điều khiển), QFT ngược
+  F   (1 qubit)    F ^= majority_i [ fold(y_i/M - phi_i) > theta_c ]   (bộ so sánh + đa số, hàm cổ điển khả nghịch)
+
+Kiểm tra:
+  (1) P(F = 1) của mạch  ==  sum_x p(x) q(x) của công thức (cùng phi)      -> phải khớp ~1e-10
+  (2) phân phối thanh ghi pha P_1 của mạch == hỗn hợp công thức            -> khoảng cách TV < 1e-3
+  (3) trung bình theo nhiều phi ngẫu nhiên == công thức đóng (phi liên tục) của tuần 1, trong vài SE
+
+Ghi chú trung thực: QFT ngược áp dụng bằng đúng ma trận unita M x M của nó, và bộ so sánh + đa số áp dụng
+bằng hoán vị cơ sở (một hàm cổ điển khả nghịch). Phần riêng của bài toán (nạp X, A_x, các phản xạ, các Q_x
+có điều khiển, dịch pha) được dựng và áp dụng từng cổng.
+
+Dùng:
+  python qnested_week2_circuit.py                         # 20 qubit (n_x=4, m=4, r=3), vài chục giây CPU
+  python qnested_week2_circuit.py --nx 5 --m 6 --gpu      # 27 qubit trên B300 (cần cupy)
+Phụ thuộc: numpy, scipy; tuỳ chọn cupy; đặt cùng thư mục với qnested_week1.py cho kiểm tra (3).
+"""
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+from scipy import stats
+
+XP = np
+
+
+def asnp(a):
+    return a.get() if hasattr(a, "get") else a
+
+
+# ==========================================================================
+# Statevector simulator (qubit k = axis k of a (2,)*n array)
+# ==========================================================================
+
+class SV:
+    def __init__(self, n, dtype=np.complex128):
+        self.n = n
+        self.psi = XP.zeros((2,) * n, dtype=dtype)
+        self.psi[(0,) * n] = 1.0
+        self.ops = 0
+
+    def gate1(self, t, g, ctrl=()):
+        """Apply 2x2 gate g on qubit t, controlled on [(qubit, value), ...]."""
+        idx = [slice(None)] * self.n
+        for c, v in ctrl:
+            idx[c] = v
+        view = self.psi[tuple(idx)]
+        ta = t - sum(1 for c, _ in ctrl if c < t)
+        s0 = view[(slice(None),) * ta + (0,)]
+        s1 = view[(slice(None),) * ta + (1,)]
+        n0 = g[0, 0] * s0 + g[0, 1] * s1
+        n1 = g[1, 0] * s0 + g[1, 1] * s1
+        s0[...] = n0
+        s1[...] = n1
+        self.ops += 1
+
+    def register_unitary(self, start, m, U):
+        """Apply an M x M unitary to the contiguous register of m qubits starting at `start`."""
+        sh = self.psi.shape
+        a, M = 2 ** start, 2 ** m
+        b = 2 ** (self.n - start - m)
+        v = self.psi.reshape(a, M, b)
+        v = XP.einsum("yk,akb->ayb", XP.asarray(U, dtype=self.psi.dtype), v)
+        self.psi = XP.ascontiguousarray(v).reshape(sh)
+        self.ops += 1
+
+    def prob1(self, q):
+        idx = [slice(None)] * self.n
+        idx[q] = 1
+        return float(asnp(XP.sum(XP.abs(self.psi[tuple(idx)]) ** 2)))
+
+    def marginal(self, start, m):
+        a, M = 2 ** start, 2 ** m
+        v = XP.abs(self.psi.reshape(a, M, -1)) ** 2
+        return asnp(v.sum(axis=(0, 2)))
+
+
+def RY(t):
+    c, s = np.cos(t / 2), np.sin(t / 2)
+    return np.array([[c, -s], [s, c]], dtype=complex)
+
+
+def PH(lam):
+    return np.array([[1, 0], [0, np.exp(1j * lam)]], dtype=complex)
+
+
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+H = np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2)
+
+
+def bits(x, n):
+    return [(x >> (n - 1 - k)) & 1 for k in range(n)]
+
+
+# ==========================================================================
+# Model and circuit pieces
+# ==========================================================================
+
+def vasicek(nx, pd, rho, eta):
+    """2^nx equal-probability bins of the systematic factor; L(x) at the bin medians."""
+    K = 2 ** nx
+    u = (np.arange(K) + 0.5) / K
+    x = stats.norm.ppf(u)
+    p = np.full(K, 1.0 / K)
+    L = stats.norm.cdf((stats.norm.ppf(pd) - np.sqrt(rho) * x) / np.sqrt(1 - rho))
+    xc = stats.norm.ppf(eta)
+    c = float(stats.norm.cdf((stats.norm.ppf(pd) - np.sqrt(rho) * xc) / np.sqrt(1 - rho)))
+    return p, L, c
+
+
+def load_X(sv, X, p):
+    """Grover–Rudolph: for each prefix, RY that splits the probability mass, controlled on the prefix."""
+    nx = len(X)
+    for k in range(nx):
+        for pre in range(2 ** k):
+            lo = pre << (nx - k)
+            half = 2 ** (nx - k - 1)
+            m0 = p[lo:lo + half].sum()
+            m1 = p[lo + half:lo + 2 * half].sum()
+            if m0 + m1 <= 0:
+                continue
+            ang = 2 * np.arccos(np.sqrt(m0 / (m0 + m1)))
+            ctrl = [(X[j], b) for j, b in enumerate(bits(pre, k))]
+            sv.gate1(X[k], RY(ang), ctrl)
+
+
+def apply_A(sv, X, O, L, dagger=False, extra=()):
+    nx = len(X)
+    for x in range(2 ** nx):
+        ang = 2 * np.arcsin(np.sqrt(L[x]))
+        ctrl = [(X[j], b) for j, b in enumerate(bits(x, nx))] + list(extra)
+        sv.gate1(O, RY(-ang if dagger else ang), ctrl)
+
+
+def apply_Q(sv, X, O, L, extra=()):
+    """Q_x = -A S0 A^dag S_chi on the objective qubit (S_chi = Z, S0 = I - 2|0><0| = -Z).
+    The global -1 is a RELATIVE phase under control, so it is applied explicitly."""
+    sv.gate1(O, Z, extra)                              # S_chi
+    apply_A(sv, X, O, L, dagger=True, extra=extra)     # A^dag
+    sv.gate1(O, -Z, extra)                             # S0
+    apply_A(sv, X, O, L, extra=extra)                  # A
+    if extra:                                          # the overall minus sign, as a phase on the control
+        (cq, cv), rest = extra[0], list(extra[1:])
+        sv.gate1(cq, np.array([[1, 0], [0, -1]], dtype=complex) if cv == 1 else
+                 np.array([[-1, 0], [0, 1]], dtype=complex), rest)
+
+
+def inner_qae(sv, X, O, P, L, phi):
+    m = len(P)
+    M = 2 ** m
+    apply_A(sv, X, O, L)
+    for q in P:
+        sv.gate1(q, H)
+    for j, q in enumerate(P):                          # qubit j has weight 2^(m-1-j)
+        for _ in range(2 ** (m - 1 - j)):
+            apply_Q(sv, X, O, L, extra=[(q, 1)])
+    for j, q in enumerate(P):                          # random phase shift: e^{2 pi i k phi}
+        sv.gate1(q, PH(2 * np.pi * phi * 2 ** (m - 1 - j)))
+    y = np.arange(M)
+    Finv = np.exp(-2j * np.pi * np.outer(y, y) / M) / np.sqrt(M)
+    sv.register_unitary(P[0], m, Finv)
+
+
+def comparator_majority(sv, Ps, F, phis, tc):
+    """F ^= majority_i [ fold(y_i/M - phi_i) > theta_c ] as a basis permutation."""
+    m = len(Ps[0])
+    M = 2 ** m
+    y = np.arange(M)
+    flags = []
+    for phi in phis:
+        t = np.mod(y / M - phi, 1.0)
+        flags.append((np.minimum(t, 1 - t) > tc).astype(int))
+    r = len(Ps)
+    # mask over (y_1, ..., y_r)
+    grids = np.meshgrid(*flags, indexing="ij")
+    maj = (sum(grids) >= (r + 1) // 2)
+    # bring axes to [rest..., P_1 bits..., ..., P_r bits..., F]
+    order = [q for P in Ps for q in P]
+    rest = [q for q in range(sv.n) if q not in order and q != F]
+    perm = rest + order + [F]
+    psi = XP.transpose(sv.psi, perm)
+    shp = psi.shape
+    psi = psi.reshape((-1,) + (M,) * r + (2,))
+    mask = XP.asarray(maj)[None, ...]
+    a0, a1 = psi[..., 0], psi[..., 1]
+    new0 = XP.where(mask, a1, a0)
+    new1 = XP.where(mask, a0, a1)
+    psi = XP.stack([new0, new1], axis=-1).reshape(shp)
+    inv = np.argsort(perm)
+    sv.psi = XP.ascontiguousarray(XP.transpose(psi, inv))
+    sv.ops += 1
+
+
+# ==========================================================================
+# Formula side (independent of the circuit)
+# ==========================================================================
+
+def fejer(d, M):
+    s = np.sin(np.pi * d)
+    out = np.ones_like(d)
+    ok = np.abs(s) > 1e-14
+    out[ok] = (np.sin(np.pi * M * d[ok]) / s[ok]) ** 2 / M ** 2
+    return out
+
+
+def formula_phase_law(a, M, phi):
+    th = np.arcsin(np.sqrt(a)) / np.pi
+    y = np.arange(M) / M
+    return 0.5 * (fejer(y - th - phi, M) + fejer(y + th - phi, M))
+
+
+def formula_flag(a, M, phi, tc):
+    y = np.arange(M) / M
+    t = np.mod(y - phi, 1.0)
+    return float(np.dot(formula_phase_law(a, M, phi), np.minimum(t, 1 - t) > tc))
+
+
+def majority_prob(ps):
+    """P(at least (r+1)/2 successes) for independent Bernoulli(ps)."""
+    dist = np.array([1.0])
+    for p in ps:
+        dist = np.convolve(dist, [1 - p, p])
+    return float(dist[(len(ps) + 1) // 2:].sum())
+
+
+# ==========================================================================
+
+def run_once(args, p, L, c, phis):
+    nx, m, r = args.nx, args.m, args.r
+    M = 2 ** m
+    X = list(range(nx))
+    Os, Ps = [], []
+    q = nx
+    for _ in range(r):
+        Os.append(q)
+        Ps.append(list(range(q + 1, q + 1 + m)))
+        q += 1 + m
+    F = q
+    n = q + 1
+    sv = SV(n, dtype=np.complex64 if args.single else np.complex128)
+    load_X(sv, X, p)
+    for i in range(r):
+        inner_qae(sv, X, Os[i], Ps[i], L, phis[i])
+    tc = np.arcsin(np.sqrt(c)) / np.pi
+    comparator_majority(sv, Ps, F, phis, tc)
+    pF = sv.prob1(F)
+    marg = sv.marginal(Ps[0][0], m)
+    # formula
+    qx = [majority_prob([formula_flag(L[x], M, ph, tc) for ph in phis]) for x in range(len(p))]
+    pF_formula = float(np.dot(p, qx))
+    marg_formula = sum(p[x] * formula_phase_law(L[x], M, phis[0]) for x in range(len(p)))
+    tv = 0.5 * np.abs(marg - marg_formula).sum()
+    return n, sv.ops, pF, pF_formula, tv
+
+
+def main():
+    global XP
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--nx", type=int, default=4)
+    ap.add_argument("--m", type=int, default=4)
+    ap.add_argument("--r", type=int, default=3)
+    ap.add_argument("--pd", type=float, default=0.02)
+    ap.add_argument("--rho", type=float, default=0.2)
+    ap.add_argument("--eta", type=float, default=0.05)
+    ap.add_argument("--n-phi", type=int, default=24, help="random phase-shift draws for check (3)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--single", action="store_true", help="complex64 (halves memory; looser tolerances)")
+    args = ap.parse_args()
+    if args.gpu:
+        try:
+            import cupy
+            XP = cupy
+            print("[info] using cupy")
+        except ImportError:
+            print("[info] cupy not found; using numpy")
+
+    # sanity: Q eigenphases are +-theta with a = sin^2(pi theta)
+    a = 0.137
+    A = RY(2 * np.arcsin(np.sqrt(a)))
+    Q = -A @ (-Z) @ A.conj().T @ Z
+    ev = np.sort(np.mod(np.angle(np.linalg.eigvals(Q)) / (2 * np.pi), 1))
+    th = np.arcsin(np.sqrt(a)) / np.pi
+    okQ = np.allclose(sorted([th, 1 - th]), ev, atol=1e-12)
+    print(f"[check] Grover eigenphases +-theta (a = sin^2 pi theta): {'PASS' if okQ else 'FAIL'}")
+
+    p, L, c = vasicek(args.nx, args.pd, args.rho, args.eta)
+    n = args.nx + args.r * (args.m + 1) + 1
+    mem = 2 ** n * (8 if args.single else 16) / 1e9
+    print(f"[info] {n} qubits (n_x={args.nx}, m={args.m}, r={args.r}); statevector {mem:.2f} GB; c={c:.4f}")
+
+    rng = np.random.default_rng(args.seed)
+    M = 2 ** args.m
+    tol_pf = 1e-5 if args.single else 1e-9
+    rows = []
+    t0 = time.time()
+    for k in range(args.n_phi):
+        phis = rng.uniform(0, 1.0 / M, args.r)
+        t = time.time()
+        n, ops, pF, pFf, tv = run_once(args, p, L, c, phis)
+        rows.append((pF, pFf, tv))
+        print(f"  draw {k}: P(F=1) circuit {pF:.10f} | formula {pFf:.10f} | |diff| {abs(pF-pFf):.1e} | "
+              f"TV(P_1) {tv:.1e} | {ops} ops, {time.time()-t:.1f}s")
+    diff = max(abs(a - b) for a, b, _ in rows)
+    tvm = max(t for _, _, t in rows)
+    ok1, ok2 = diff < tol_pf, tvm < 1e-3
+
+    # (3) average over random phase shifts vs the continuous closed form of week 1
+    ok3, z = None, None
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import qnested_week1 as w1
+        P1 = w1.flag_prob(L, args.m, c)
+        q_cont = stats.binom.sf((args.r - 1) // 2, args.r, P1)
+        target = float(np.dot(p, q_cont))
+        vals = np.array([a for a, _, _ in rows])
+        se = vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else np.nan
+        z = abs(vals.mean() - target) / se if se > 0 else np.inf
+        ok3 = z < 3
+        print(f"[check 3] mean over {len(vals)} phase draws {vals.mean():.6f} ± {se:.6f} vs week-1 closed form "
+              f"{target:.6f}  (z = {z:.2f})")
+    except ImportError:
+        print("[check 3] qnested_week1.py not found next to this script — skipped")
+
+    print("\n=== TÓM TẮT (chép khối này) ===")
+    print(f"{n} qubits | n_x={args.nx} m={args.m} r={args.r} | {args.n_phi} phase draws | {time.time()-t0:.0f}s")
+    print(f"(1) P(F=1) mạch vs công thức: max |diff| = {diff:.1e} (ngưỡng {tol_pf:.0e}) -> {'PASS' if ok1 else 'FAIL'}")
+    print(f"(2) phân phối thanh ghi pha: max TV = {tvm:.1e} (ngưỡng 1e-3) -> {'PASS' if ok2 else 'FAIL'}")
+    if ok3 is not None:
+        print(f"(3) trung bình theo pha vs công thức đóng tuần 1: z = {z:.2f} (< 3) -> {'PASS' if ok3 else 'FAIL'}")
+    allok = okQ and ok1 and ok2 and (ok3 is not False)
+    print("KL: " + ("ĐẠT — bộ giả lập tuần 1 khớp mạch thật; các độ dốc tuần 1 đứng được."
+                    if allok else "KHÔNG ĐẠT — gửi log; không dùng kết quả tuần 1 cho tới khi sửa xong."))
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+
+
+
+#!/usr/bin/env python3
+"""
 pilot_baf.py — Pilot tuần 1: hướng "copula (lượng tử) phát hiện gian lận" có khả thi trên BAF không?
 
 Ý tưởng cần kiểm tra: kẻ gian có từng chỉ số trông bình thường nhưng TỔ HỢP chỉ số bất thường;
