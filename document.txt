@@ -1240,7 +1240,11 @@ model = DDP(
 )
 optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
 sample_batch = sample_batch.to(device)
-loss_fn = torch.nn.CrossEntropyLoss(weight=torch.FloatTensor([config.w_ce1, config.w_ce2]).to(device))
+loss_fn = torch.nn.CrossEntropyLoss(weight=torch.FloatTensor([config.w_ce1, config.w_ce2]).to(device)]
+class_samples = [3245716, 2530]
+criterion = DWBLoss(class_counts=class_samples)
+
+
 
 
 best_val_f1 = 0
@@ -1288,7 +1292,7 @@ for epoch in range(config.epochs):
         pred = out[mask]
         ground_truth = edge_obj.y[mask]
         
-        loss = loss_fn(pred, ground_truth)
+        loss = criterion(pred, ground_truth)
         loss.backward()
         
         # Clip Gradients & Optimize
