@@ -695,7 +695,7 @@ from torch_geometric.nn.aggr import DegreeScalerAggregation
 from torch_scatter import scatter, scatter_softmax
 
 
-class ExSTraQtPnaFeatureConcatAgg(nn.Module):
+class PBCC(nn.Module):
     """ExSTraQt Temporal Features combined with PNA (Degree Scaler Aggregation).
 
     This module extracts temporal features from edge timestamps and amounts,
@@ -873,7 +873,7 @@ class MultiEdgeAggModule(nn.Module):
             uniq_index, inverse_indices = torch.unique(index, return_inverse=True)
             d = degree(inverse_indices, num_nodes=uniq_index.numel(), dtype=torch.long)
             deg = torch.bincount(d, minlength=1)
-            self.agg = ExSTraQtPnaGatedFusionAgg(n_hidden=n_hidden, deg=deg)
+            self.agg = PBCC(n_hidden=n_hidden, deg=deg)
         elif agg_type == 'sum':
             self.agg = SumAgg()
         elif agg_type == 'transformer':
@@ -978,9 +978,9 @@ class GnnHelper(torch.nn.Module):
 
                         edge_input = torch.cat([x[src], x[dst], remapped_edge_attr, edge_attr], dim=-1)
                         edge_update = self.emlps[i](edge_input)
-#                        edge_attr= edge_attr + edge_update / 2
-                        edge_update = torch.tanh(edge_update)
-                        edge_attr = edge_attr + edge_update
+                        edge_attr= edge_attr + edge_update / 2
+#                        edge_update = torch.tanh(edge_update)
+#                        edge_attr = edge_attr + edge_update
 #
 #                        edge_update_new = torch.tanh(
 #                            self.emlps[i](edge_input)
@@ -1156,67 +1156,77 @@ def evaluate_hetero(loader, inds, model, data, device):
     model.train()
     return pred, ground_truth, f1, auc, precision, recall
 
-import math
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+
 
 class DWBLoss(nn.Module):
-    """
-    Entropy-Adaptive DWB Loss (Tối ưu tốc độ CUDA/CPU).
-    Giữ nguyên 100% công thức DWBLoss gốc + Entropy Adaptive Damping.
-    """
     def __init__(self, class_counts, reduction='mean'):
-        super().__init__()
+        """
+        Khởi tạo DWB Loss.
+        
+        Args:
+            class_counts (list hoặc hoặc tuple hoặc Tensor): Số lượng mẫu của từng lớp trong tập huấn luyện.
+            reduction (str): Cách giảm thiểu loss ('mean', 'sum', hoặc 'none').
+        """
+        super(DWBLoss, self).__init__()
         self.reduction = reduction
-
-        counts = torch.as_tensor(class_counts, dtype=torch.float32)
-        N = counts.sum().item()
-        K = float(counts.numel())
+        
+        # Chuyển số lượng mẫu thành tensor dạng float
+        counts = torch.tensor(class_counts, dtype=torch.float32)
         max_count = torch.max(counts)
-
-        # 1. Shannon Entropy chuẩn hóa
-        pi = counts / N
-        H_raw = -(pi * torch.log(pi.clamp_min(1e-12))).sum()
-        H_norm = (H_raw / math.log(K)).clamp(0.0, 1.0)
         
-        # 2. Hệ số Damping gamma
-        gamma = 0.5 + 0.5 * H_norm
+        # Tính trọng số tĩnh w_j cho từng lớp theo Công thức (8):
+        # w_j = log( max(n_k) / n_j ) + 1
+        # Thêm eps nhỏ để tránh chia cho 0 nếu có lớp không có mẫu nào
+        self.weights = torch.log(max_count / (counts + 1e-8)) + 1.0
 
-        # 3. Đăng ký weights vào buffer để PyTorch tự quản lý Device (GPU/CPU)
-        # Giúp loại bỏ hoàn toàn dòng `self.weights = self.weights.to(...)` trong forward
-        log_ratio = torch.log(max_count / (counts + 1e-8))
-        weights = torch.pow(log_ratio, gamma) + 1.0
+    def forward(self, logits, targets):
+        """
+        Tính toán DWB Loss.
         
-        self.register_buffer("weights", weights)
-        self.register_buffer("gamma_used", gamma)
-
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        # 1. Log-softmax chính xác & nhanh ở cấp độ CUDA
+        Args:
+            logits (Tensor): Đầu ra chưa qua kích hoạt của mô hình, hình dạng (batch_size, num_classes).
+            targets (Tensor): Nhãn thực tế (ground-truth dạng số nguyên), hình dạng (batch_size,).
+        """
+        # Đảm bảo trọng số w_j nằm trên cùng thiết bị (CPU/GPU) với logits
+        self.weights = self.weights.to(logits.device)
+        
+        # 1. Tính xác suất p_ij của các lớp bằng Softmax
+        probs = F.softmax(logits, dim=-1)
+        
+        # 2. Tính log(p_ij) ổn định bằng log_softmax (tránh lỗi log(0))
         log_probs = F.log_softmax(logits, dim=-1)
         
-        # 2. Nhanh hơn gather: Dùng direct indexing trên batch
+        # 3. Trích xuất p_y và log(p_y) của lớp thực tế (ground-truth) cho từng mẫu
         batch_size = logits.size(0)
-        batch_idx = torch.arange(batch_size, device=logits.device)
+        batch_indices = torch.arange(batch_size, device=logits.device)
         
-        log_p_y = log_probs[batch_idx, targets]
-        p_y = log_p_y.exp()  # Tận dụng log_p_y đã tính sẵn thay vì chạy F.softmax lại từ đầu
+        p_y = probs[batch_indices, targets]
+        log_p_y = log_probs[batch_indices, targets]
         
-        # 3. Lấy trọng số lớp trực tiếp từ buffer đã đăng ký
-        w_y = self.weights.to(targets.device)[targets]
-
-        # 4. Gom nhóm biểu thức để GPU thực thi song song
-        one_minus_py = 1.0 - p_y
-        dynamic_weight = torch.pow(w_y, one_minus_py)
+        # 4. Lấy trọng số tĩnh w_y tương ứng với lớp thực tế của từng mẫu
+        w_y = self.weights[targets]
         
-        # Loss = - w_y^(1-p_y) * log(p_y) - p_y * (1 - p_y)
-        loss = -dynamic_weight * log_p_y - p_y * one_minus_py
-
+        # 5. Tính Thành phần 1: Dynamically Weighted CE 
+        # công thức: - (w_y) ^ (1 - p_y) * log(p_y)
+        dynamic_weight = torch.pow(w_y, 1.0 - p_y)
+        term1 = - dynamic_weight * log_p_y
+        
+        # 6. Tính Thành phần 2: Regularization (Entropy của Brier Score)
+        # công thức: - p_y * (1 - p_y)
+        term2 = - p_y * (1.0 - p_y)
+        
+        # 7. Tổng hợp DWB Loss cho từng mẫu theo Công thức (13)
+        loss = term1 + term2
+        
+        # Áp dụng phương thức giảm thiểu (reduction) cho cả batch
         if self.reduction == 'mean':
-            return loss.mean()
+            return torch.mean(loss)
         elif self.reduction == 'sum':
-            return loss.sum()
-        return loss
+            return torch.sum(loss)
+        else:
+            return loss
+
+
     
 model = get_model(sample_batch, config)
 model.to(device)
