@@ -39,6 +39,7 @@ from torch_geometric.nn import BatchNorm, Linear, PNAConv, to_hetero
 from torch_geometric.nn.aggr import DegreeScalerAggregation
 from torch_geometric.transforms import BaseTransform
 from torch_geometric.utils import degree
+from tqdm import tqdm
 
 from pbcc import PBCCAgg, causal_pair_descriptors, compute_s_z, pair_degree_histogram
 
@@ -143,7 +144,9 @@ def temporal_split(timestamps, split_per=(0.6, 0.2, 0.2)):
 def load_arrays(csv, cache_dir, dataset):
     path = os.path.join(cache_dir, f"{dataset}_arrays.pt")
     if os.path.exists(path):
+        log(f"loading cached arrays {path}")
         return torch.load(path, weights_only=False)
+    log(f"reading {csv} (first time only, then cached) ...")
     df = pd.read_csv(csv)
     df["Timestamp"] = df["Timestamp"] - df["Timestamp"].min()
     A = dict(
@@ -170,7 +173,9 @@ def load_ctx(A, cfg, cache_dir, dataset):
     tag = f"T{cfg['temperature']}_c{cfg['clip']}_d{int(cfg['ftc_divide_np'])}"
     path = os.path.join(cache_dir, f"{dataset}_ctx_{tag}.pt")
     if os.path.exists(path):
+        log(f"loading cached causal descriptors {path}")
         return torch.load(path)
+    log("computing causal pair descriptors (first time only, may take several minutes) ...")
     ctx = causal_pair_descriptors(A["src"], A["dst"], A["t"].double(), A["z"], A["s_z"],
                                   temperature=cfg["temperature"], clip=cfg["clip"],
                                   ftc_divide_np=cfg["ftc_divide_np"])
@@ -450,11 +455,14 @@ def best_threshold(prob, y):
     return float(th[int(np.argmax(f1))])
 
 
+TQDM = dict(mininterval=10, ascii=True, dynamic_ncols=True)   # set in main from --tqdm_interval
+
+
 @torch.no_grad()
-def evaluate(model, loader, data, seed_pos, device):
+def evaluate(model, loader, data, seed_pos, device, desc="eval"):
     model.eval()
     P, Y, G, miss = [], [], [], 0
-    for batch in loader:
+    for batch in tqdm(loader, desc=desc, **TQDM):
         batch, mask, m = prepare(batch, data, seed_pos)
         miss += m
         batch = batch.to(device)
@@ -496,7 +504,10 @@ def get_args():
     ap.add_argument("--patience", type=int, default=0, help="early stopping on val F1 (0 = off)")
     ap.add_argument("--max_hours", type=float, default=11.0, help="stop training after this, then test best ckpt")
     ap.add_argument("--num_workers", type=int, default=0)
+    ap.add_argument("--tqdm_interval", type=float, default=10.0,
+                    help="seconds between progress-bar refreshes (larger = less output in Kaggle logs)")
     args = ap.parse_args()
+    TQDM["mininterval"] = args.tqdm_interval
 
     defaults = dict(n_hidden=65, n_gnn_layers=2, lr=6e-4, epochs=50, batch_size=4096, num_neighs=[100, 100],
                     final_dropout=0.1, w_ce1=1.0, w_ce2=6.0)
@@ -588,7 +599,8 @@ def main():
             sampler.set_epoch(epoch)
         model.train()
         tot, cnt = 0.0, 0
-        for batch in tr_loader:
+        pbar = tqdm(tr_loader, desc=f"ep {epoch + 1}/{args.epochs} train", disable=(rank != 0), **TQDM)
+        for it, batch in enumerate(pbar):
             batch, mask, _ = prepare(batch, tr_data, seeds["tr"])
             batch = batch.to(device)
             mask = mask.to(device)
@@ -600,16 +612,22 @@ def main():
             opt.step()
             tot += loss.item() * out.size(0)
             cnt += out.size(0)
+            if it % 20 == 0:
+                pbar.set_postfix(loss=f"{tot / max(cnt, 1):.4f}", best_val_f1=f"{max(best_f1, 0):.4f}")
+        pbar.close()
         stop = False
         if rank == 0:
-            vp, vy, _, vm = evaluate(raw, va_loader, val_data, seeds["va"], device)
+            vp, vy, _, vm = evaluate(raw, va_loader, val_data, seeds["va"], device, desc=f"ep {epoch + 1} val")
             vf1 = metrics(vp, vy)["f1"]
             history.append(dict(epoch=epoch, loss=tot / max(cnt, 1), val_f1=vf1))
             if vf1 > best_f1:
                 best_f1, best_ep = vf1, epoch
                 torch.save(raw.state_dict(), ckpt)
-            log(f"ep {epoch:3d} loss {tot / max(cnt, 1):.4f} val_f1 {vf1:.4f} best {best_f1:.4f}@{best_ep} "
-                f"missing_val_seeds {vm} {(time.time() - t0) / 3600:.2f}h", rank)
+            el = (time.time() - t0) / 3600
+            eta = el / (epoch + 1) * (args.epochs - epoch - 1)
+            log(f"ep {epoch + 1}/{args.epochs} loss {tot / max(cnt, 1):.4f} val_f1 {vf1:.4f} "
+                f"best {best_f1:.4f}@ep{best_ep + 1} | elapsed {el:.2f}h, ETA {eta:.2f}h "
+                f"(missing_val_seeds {vm})", rank)
             if args.patience and epoch - best_ep >= args.patience:
                 stop = True
             if (time.time() - t0) / 3600 > args.max_hours:
@@ -622,8 +640,9 @@ def main():
         dist.barrier()
     if rank == 0:
         raw.load_state_dict(torch.load(ckpt, map_location=device))
-        vp, vy, vg, _ = evaluate(raw, va_loader, val_data, seeds["va"], device)
-        tp, ty, tg, tm = evaluate(raw, te_loader, te_data, seeds["te"], device)
+        log(f"loading best checkpoint (epoch {best_ep + 1}) for the final evaluation", rank)
+        vp, vy, vg, _ = evaluate(raw, va_loader, val_data, seeds["va"], device, desc="final val")
+        tp, ty, tg, tm = evaluate(raw, te_loader, te_data, seeds["te"], device, desc="final TEST")
         thr = best_threshold(vp, vy)
         res = dict(run=run, dataset=args.dataset, exp=args.exp, seed=args.seed, past_only=args.past_only, cfg=cfg,
                    hparams={k: getattr(args, k) for k in ("n_hidden", "n_gnn_layers", "lr", "epochs", "batch_size",

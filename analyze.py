@@ -23,6 +23,11 @@ import os
 import numpy as np
 import pandas as pd
 from scipy import stats
+try:
+    from tqdm import tqdm
+except ImportError:          # progress bars are optional here
+    def tqdm(x, **kw):
+        return x
 
 METRICS = ["f1", "precision", "recall", "pr_auc", "ap", "recall_at_p90", "prec_at_0.001", "rec_at_0.001"]
 BUCKETS = [(1, 1, "1"), (2, 5, "2-5"), (6, 20, "6-20"), (21, 10 ** 12, ">20")]
@@ -170,7 +175,7 @@ def cmd_compare(a):
             mwu = stats.mannwhitneyu(fa, fb, alternative="two-sided").pvalue if len(fa) > 1 and len(fb) > 1 else np.nan
             seeds = sorted(set(A.index) & set(Bq.index))
             boots, obs = [], []
-            for s in seeds:
+            for s in tqdm(seeds, desc=f"bootstrap {ds} {a.main} vs {other}", ascii=True):
                 o, d = boot_f1_diff(a.runs, A.loc[s, "run"], Bq.loc[s, "run"], a.n_boot, rng)
                 obs.append(o)
                 boots.append(d)
@@ -206,7 +211,8 @@ def cmd_strata(a):
             continue
         pt = pair_table(csv)
         for exp in a.exps:
-            for _, r in df[(df.dataset == ds) & (df.exp == exp) & (~df.past)].iterrows():
+            sel = df[(df.dataset == ds) & (df.exp == exp) & (~df.past)]
+            for _, r in tqdm(list(sel.iterrows()), desc=f"strata {ds} {exp}", ascii=True):
                 gid, prob, y = preds(a.runs, r["run"])
                 for col in ("n_full", "n_prefix"):
                     lab = bucket_of(pt[col].values[gid])

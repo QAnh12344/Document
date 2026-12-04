@@ -92,13 +92,20 @@ def main():
                 jobs.append((run, cmd))
 
     print(f"Phase {a.phase}: {len(jobs)} runs to do")
+    durations, start_all = [], time.time()
     for i, (run, cmd) in enumerate(jobs, 1):
-        print(f"\n=== [{i}/{len(jobs)}] {run}\n{' '.join(cmd)}", flush=True)
+        done = i - 1
+        bar = "#" * int(30 * done / max(len(jobs), 1))
+        eta = f"{(sum(durations) / len(durations)) * (len(jobs) - done) / 3600:.1f}h" if durations else "?"
+        print(f"\n{'=' * 78}\nPHASE {a.phase} PROGRESS [{bar:<30}] {done}/{len(jobs)} runs done | "
+              f"elapsed {(time.time() - start_all) / 3600:.1f}h | ETA {eta}\n"
+              f"NOW: {run}\n{' '.join(cmd)}\n{'=' * 78}", flush=True)
         if a.dry_run:
             continue
         t0 = time.time()
         rc = subprocess.call(cmd)
-        print(f"=== {run} exit={rc} {(time.time() - t0) / 60:.1f} min", flush=True)
+        durations.append(time.time() - t0)
+        print(f"=== {run} finished: exit={rc} ({durations[-1] / 60:.1f} min)", flush=True)
         if rc != 0:
             with open(os.path.join(a.out_dir, "failed_runs.txt"), "a") as f:
                 f.write(f"{run}\t{' '.join(cmd)}\n")
