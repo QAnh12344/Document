@@ -55,7 +55,8 @@ FWD, REV = ("node", "to", "node"), ("node", "rev_to", "node")
 # Experiments
 # ---------------------------------------------------------------------------
 BASE = dict(mode="pbcc", causal=True, loss="dwb", gate_pos="pre", proj_bias=True, desc_mask=None,
-            norm="ln", shuffle_ctx=False, temperature=3.0, clip=2.0, ftc_divide_np=True)
+            norm="ln", shuffle_ctx=False, temperature=3.0, clip=2.0, ftc_divide_np=True,
+            raw_amount=False, pair_deg="train")
 DESC = ["f_tc", "f_std", "f_vol", "f_mv", "f_sk", "f_dur"]
 
 
@@ -70,7 +71,8 @@ EXPERIMENTS = {
     "pna": _e(mode="pna", causal=False),                     # unconditioned PNAAgg (same projection/residual)
     "pbcc_inbatch": _e(causal=False),                        # PBCC exactly as written (batch, full window)
     "pbcc_causal": _e(),                                     # PBCC with causal prefix descriptors (proposed main)
-    "fc_inbatch": _e(mode="fc", causal=False),               # = the old code
+    "fc_inbatch": _e(mode="fc", causal=False),               # FC with log amounts
+    "fc_old": _e(mode="fc", causal=False, raw_amount=True, pair_deg="batch"),  # exact replica of the old script
     # Phase 2 - baselines under one protocol + loss disentangling
     "mega_pna": _e(mode="mega_pna", causal=False, loss="ce"),
     "mega_pna_dwb": _e(mode="mega_pna", causal=False, loss="dwb"),
@@ -189,20 +191,28 @@ def load_ctx(A, cfg, cache_dir, dataset):
     return ctx
 
 
-def build_graphs(A, ctx):
-    """tr graph = train edges; val graph = train+val edges; test graph = all edges
-    (standard Multi-GNN protocol). Edge features z-normalised with TRAIN statistics."""
-    ea = A["ea"]
-    mu, sd = ea[A["tr"]].mean(0), ea[A["tr"]].std(0)
+def _znorm(x, ref):
+    mu, sd = ref.mean(0), ref.std(0)
     sd[sd == 0] = 1.0
-    ea = (ea - mu) / sd
-    zf = A["z"].float()
+    return (x - mu) / sd
+
+
+def build_graphs(A, ctx, norm_stats="split", raw_amount=False):
+    """tr graph = train edges; val graph = train+val edges; test graph = all edges
+    (standard Multi-GNN protocol).
+    norm_stats='split' (default): each graph z-normalised with its own statistics, exactly as in
+    Multi-GNN / MEGA-GNN (keeps the Timestamp feature in range for val/test).
+    norm_stats='train': all graphs normalised with training statistics."""
+    # raw_amount=True reproduces the old script, which passed the RAW 'Amount Received' as "log_amounts"
+    zf = A["amount"].float() if raw_amount else A["z"].float()
+    ea_train_norm = _znorm(A["ea"], A["ea"][A["tr"]]) if norm_stats == "train" else None
 
     def make(eids):
+        ea_e = ea_train_norm[eids] if ea_train_norm is not None else _znorm(A["ea"][eids], A["ea"][eids])
         d = HeteroData()
         d["node"].x = torch.zeros(A["N"], 1)           # = z_norm(ones) in Multi-GNN
         ei = torch.stack([A["src"][eids], A["dst"][eids]])
-        shared = dict(edge_attr=ea[eids], timestamps=A["t"][eids], log_amounts=zf[eids],
+        shared = dict(edge_attr=ea_e, timestamps=A["t"][eids], log_amounts=zf[eids],
                       ctx=ctx[eids], simp_edge_batch=A["pair_id"][eids], gid=eids.clone())
         for et, idx in ((FWD, ei), (REV, ei.flip(0))):
             d[et].edge_index = idx
@@ -531,6 +541,8 @@ def get_args():
     ap.add_argument("--max_hours", type=float, default=72.0,
                     help="stop training after this many hours, then test the best ckpt (use 11 on Kaggle)")
     ap.add_argument("--prepare_only", action="store_true", help="only build the data caches, then exit")
+    ap.add_argument("--norm_stats", choices=["split", "train"], default="split",
+                    help="edge-feature normalisation: per graph as in Multi-GNN/MEGA (default) or train stats")
     ap.add_argument("--eval_every", type=int, default=1, help="run validation every k epochs (last epoch always)")
     ap.add_argument("--prefetch", type=int, default=4, help="batches prefetched per loader worker")
     ap.add_argument("--num_workers", type=int, default=0)
@@ -541,10 +553,15 @@ def get_args():
 
     defaults = dict(n_hidden=65, n_gnn_layers=2, lr=6e-4, epochs=50, batch_size=4096, num_neighs=[100, 100],
                     final_dropout=0.1, w_ce1=1.0, w_ce2=6.0)
+    # the authors' original script overrode these two after loading config.pt -> same here
+    forced = dict(batch_size=4096, num_neighs=[100, 100])
     old = torch.load(args.config_pt, weights_only=False) if args.config_pt else None
     for k, v in defaults.items():
         if getattr(args, k) is None:
-            setattr(args, k, getattr(old, k, v) if old is not None else v)
+            if k in forced:
+                setattr(args, k, forced[k])
+            else:
+                setattr(args, k, getattr(old, k, v) if old is not None else v)
     args.n_hidden = int(round(args.n_hidden))
     assert args.n_hidden % 5 == 0, "PNAConv(towers=5) needs n_hidden divisible by 5"
     return args
@@ -583,8 +600,7 @@ def main():
     if args.prepare_only:
         log(f"cache ready for {args.dataset} / {args.exp}", rank)
         return
-    tr_data, val_data, te_data, seeds = build_graphs(A, ctx)
-    pair_deg = pair_degree_histogram(A["src"][A["tr"]], A["dst"][A["tr"]])
+    tr_data, val_data, te_data, seeds = build_graphs(A, ctx, args.norm_stats, cfg["raw_amount"])
     class_counts = torch.bincount(A["y"][A["tr"]], minlength=2).tolist()
     log(f"edges={A['t'].numel()} train/val/test={len(A['tr'])}/{len(A['va'])}/{len(A['te'])} "
         f"split_days={A['split_days']} train_class_counts={class_counts} s_z={A['s_z']:.4f}", rank)
@@ -599,6 +615,11 @@ def main():
     sb = next(iter(make_loader(tr_data, seeds["tr"], probe, shuffle=True)))
     s_edges = torch.unique(torch.cat([sb[FWD].edge_index, sb[REV].edge_index], dim=1), dim=1)
     node_deg = torch.bincount(degree(s_edges[1], num_nodes=sb["node"].num_nodes, dtype=torch.long), minlength=1)
+    if cfg["pair_deg"] == "batch":                 # as in the old script
+        u, inv = torch.unique(sb[FWD].simp_edge_batch, return_inverse=True)
+        pair_deg = torch.bincount(degree(inv, num_nodes=u.numel(), dtype=torch.long), minlength=1)
+    else:                                          # as stated in the paper
+        pair_deg = pair_degree_histogram(A["src"][A["tr"]], A["dst"][A["tr"]])
     model = MultiMPNN(num_features=sb["node"].x.shape[1], edge_dim=sb[FWD].edge_attr.shape[1], n_hidden=args.n_hidden,
                       num_gnn_layers=args.n_gnn_layers, node_deg=node_deg, pair_deg=pair_deg, cfg=cfg,
                       final_dropout=args.final_dropout, dropout_p=args.dropout_p).to(device)
@@ -655,16 +676,20 @@ def main():
         do_eval = (epoch + 1) % args.eval_every == 0 or epoch + 1 == args.epochs
         if rank == 0 and do_eval:
             vp, vy, _, vm = evaluate(raw, va_loader, val_data, seeds["va"], device, desc=f"ep {epoch + 1} val")
-            vf1 = metrics(vp, vy)["f1"]
-            history.append(dict(epoch=epoch, loss=tot / max(cnt, 1), val_f1=vf1))
+            vm_ = metrics(vp, vy)
+            vf1 = vm_["f1"]
+            vbest = metrics(vp, vy, thr=best_threshold(vp, vy))["f1"]
+            history.append(dict(epoch=epoch, loss=tot / max(cnt, 1), val_f1=vf1, val_pr_auc=vm_["pr_auc"],
+                                val_f1_bestthr=vbest, val_mean_p_pos=float(vp[vy == 1].mean())))
             if vf1 > best_f1:
                 best_f1, best_ep = vf1, epoch
                 torch.save(raw.state_dict(), ckpt)
             el = (time.time() - t0) / 3600
             eta = el / (epoch + 1) * (args.epochs - epoch - 1)
             log(f"ep {epoch + 1}/{args.epochs} loss {tot / max(cnt, 1):.4f} val_f1 {vf1:.4f} "
-                f"best {best_f1:.4f}@ep{best_ep + 1} | elapsed {el:.2f}h, ETA {eta:.2f}h "
-                f"(missing_val_seeds {vm})", rank)
+                f"val_pr_auc {vm_['pr_auc']:.4f} val_f1@best_thr {vbest:.4f} "
+                f"mean_p(laundering) {float(vp[vy == 1].mean()):.3f} | best {best_f1:.4f}@ep{best_ep + 1} "
+                f"| elapsed {el:.2f}h, ETA {eta:.2f}h (missing_val_seeds {vm})", rank)
             if args.patience and epoch - best_ep >= args.patience:
                 stop = True
         if rank == 0 and not do_eval:
