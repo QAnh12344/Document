@@ -1,3 +1,8 @@
+python analyze.py summary
+python analyze.py compare --main pbcc_causal --others pna pbcc_inbatch fc_inbatch fc_old
+
+
+
 import torch
 from torch_geometric.data import Data, HeteroData
 from torch_geometric.typing import OptTensor
