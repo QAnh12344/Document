@@ -37,7 +37,7 @@ from torch_geometric.data import HeteroData
 from torch_geometric.loader import LinkNeighborLoader
 from torch_geometric.nn import BatchNorm, Linear, PNAConv, to_hetero
 from torch_geometric.nn.aggr import DegreeScalerAggregation
-from torch_geometric.transforms import BaseTransform
+from torch_geometric.transforms import BaseTransform, Compose
 from torch_geometric.utils import degree
 from tqdm import tqdm
 
@@ -141,6 +141,12 @@ def temporal_split(timestamps, split_per=(0.6, 0.2, 0.2)):
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
+def _atomic_save(obj, path):
+    tmp = f"{path}.tmp{os.getpid()}"
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 def load_arrays(csv, cache_dir, dataset):
     path = os.path.join(cache_dir, f"{dataset}_arrays.pt")
     if os.path.exists(path):
@@ -163,7 +169,7 @@ def load_arrays(csv, cache_dir, dataset):
     A["z"] = torch.log1p(A["amount"].clamp_min(0))
     _, A["pair_id"] = torch.unique(A["src"] * A["N"] + A["dst"], return_inverse=True)
     A["s_z"] = compute_s_z(A["z"][A["tr"]])
-    torch.save(A, path)
+    _atomic_save(A, path)
     return A
 
 
@@ -179,7 +185,7 @@ def load_ctx(A, cfg, cache_dir, dataset):
     ctx = causal_pair_descriptors(A["src"], A["dst"], A["t"].double(), A["z"], A["s_z"],
                                   temperature=cfg["temperature"], clip=cfg["clip"],
                                   ftc_divide_np=cfg["ftc_divide_np"])
-    torch.save(ctx, path)
+    _atomic_save(ctx, path)
     return ctx
 
 
@@ -224,11 +230,28 @@ class AddEgoIds(BaseTransform):
         return data
 
 
+class PrepareBatch(BaseTransform):
+    """Adds missing seed edges + port numbers and stores the seed mask, inside the loader,
+    so that with --num_workers > 0 this CPU work runs in parallel worker processes."""
+
+    def __init__(self, data, seed_pos):
+        self.data, self.seed_pos = data, seed_pos
+
+    def forward(self, batch):
+        batch, mask, n_miss = prepare(batch, self.data, self.seed_pos)
+        batch[FWD].seed_mask = mask
+        batch.n_missing = n_miss
+        return batch
+
+
 def make_loader(data, seed_pos, args, shuffle=False, sampler=None):
     st = data[FWD]
     kw = dict(num_neighbors=args.num_neighs, edge_label_index=(FWD, st.edge_index[:, seed_pos]),
-              edge_label=st.y[seed_pos], batch_size=args.batch_size, transform=AddEgoIds(),
+              edge_label=st.y[seed_pos], batch_size=args.batch_size,
+              transform=Compose([AddEgoIds(), PrepareBatch(data, seed_pos)]),
               num_workers=args.num_workers)
+    if args.num_workers > 0:
+        kw.update(filter_per_worker=True, persistent_workers=True, prefetch_factor=args.prefetch)
     if args.past_only:
         kw.update(time_attr="timestamps", edge_label_time=st.timestamps[seed_pos], temporal_strategy="uniform")
     if sampler is not None:
@@ -236,7 +259,11 @@ def make_loader(data, seed_pos, args, shuffle=False, sampler=None):
     else:
         kw.update(shuffle=shuffle)
     try:
-        return LinkNeighborLoader(data, **kw)
+        try:
+            return LinkNeighborLoader(data, **kw)
+        except TypeError:                       # older PyG without filter_per_worker
+            kw.pop("filter_per_worker", None)
+            return LinkNeighborLoader(data, **kw)
     except Exception as ex:
         if args.past_only:
             raise RuntimeError("--past_only needs edge-level temporal sampling (PyG >= 2.5 with pyg-lib). "
@@ -463,10 +490,9 @@ def evaluate(model, loader, data, seed_pos, device, desc="eval"):
     model.eval()
     P, Y, G, miss = [], [], [], 0
     for batch in tqdm(loader, desc=desc, **TQDM):
-        batch, mask, m = prepare(batch, data, seed_pos)
-        miss += m
-        batch = batch.to(device)
-        mask = mask.to(device)
+        miss += int(batch.n_missing)
+        batch = batch.to(device, non_blocking=True)
+        mask = batch[FWD].seed_mask
         out = model(batch)[mask]
         P.append(F.softmax(out, dim=-1)[:, 1].float().cpu())
         Y.append(batch[FWD].y[mask].cpu())
@@ -502,7 +528,11 @@ def get_args():
     ap.add_argument("--w_ce2", type=float, default=None)
     ap.add_argument("--dropout_p", type=float, default=0.4, help="dropout inside the multi-edge aggregator")
     ap.add_argument("--patience", type=int, default=0, help="early stopping on val F1 (0 = off)")
-    ap.add_argument("--max_hours", type=float, default=11.0, help="stop training after this, then test best ckpt")
+    ap.add_argument("--max_hours", type=float, default=72.0,
+                    help="stop training after this many hours, then test the best ckpt (use 11 on Kaggle)")
+    ap.add_argument("--prepare_only", action="store_true", help="only build the data caches, then exit")
+    ap.add_argument("--eval_every", type=int, default=1, help="run validation every k epochs (last epoch always)")
+    ap.add_argument("--prefetch", type=int, default=4, help="batches prefetched per loader worker")
     ap.add_argument("--num_workers", type=int, default=0)
     ap.add_argument("--tqdm_interval", type=float, default=10.0,
                     help="seconds between progress-bar refreshes (larger = less output in Kaggle logs)")
@@ -532,6 +562,8 @@ def main():
     else:
         device, rank, local_rank = torch.device("cuda" if torch.cuda.is_available() else "cpu"), 0, 0
     set_seed(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = True     # faster Linear layers on Ampere/Hopper/Blackwell
+    torch.backends.cudnn.allow_tf32 = True
 
     run = f"{args.dataset}__{args.exp}{'__past' if args.past_only else ''}__s{args.seed}"
     for sub in ("results", "preds", "ckpt"):
@@ -548,6 +580,9 @@ def main():
     ctx = load_ctx(A, cfg, args.cache_dir, args.dataset)
     if ddp and rank == 0:
         dist.barrier()
+    if args.prepare_only:
+        log(f"cache ready for {args.dataset} / {args.exp}", rank)
+        return
     tr_data, val_data, te_data, seeds = build_graphs(A, ctx)
     pair_deg = pair_degree_histogram(A["src"][A["tr"]], A["dst"][A["tr"]])
     class_counts = torch.bincount(A["y"][A["tr"]], minlength=2).tolist()
@@ -560,7 +595,8 @@ def main():
     te_loader = make_loader(te_data, seeds["te"], args)
 
     # model dims from one prepared batch (as in MEGA code)
-    sb, _, _ = prepare(next(iter(make_loader(tr_data, seeds["tr"], args, shuffle=True))), tr_data, seeds["tr"])
+    probe = argparse.Namespace(**{**vars(args), "num_workers": 0})
+    sb = next(iter(make_loader(tr_data, seeds["tr"], probe, shuffle=True)))
     s_edges = torch.unique(torch.cat([sb[FWD].edge_index, sb[REV].edge_index], dim=1), dim=1)
     node_deg = torch.bincount(degree(s_edges[1], num_nodes=sb["node"].num_nodes, dtype=torch.long), minlength=1)
     model = MultiMPNN(num_features=sb["node"].x.shape[1], edge_dim=sb[FWD].edge_attr.shape[1], n_hidden=args.n_hidden,
@@ -601,22 +637,23 @@ def main():
         tot, cnt = 0.0, 0
         pbar = tqdm(tr_loader, desc=f"ep {epoch + 1}/{args.epochs} train", disable=(rank != 0), **TQDM)
         for it, batch in enumerate(pbar):
-            batch, mask, _ = prepare(batch, tr_data, seeds["tr"])
-            batch = batch.to(device)
-            mask = mask.to(device)
+            batch = batch.to(device, non_blocking=True)
+            mask = batch[FWD].seed_mask
             opt.zero_grad()
             out = model(batch)[mask]
             loss = crit(out, batch[FWD].y[mask])
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            tot += loss.item() * out.size(0)
+            tot += loss.detach() * out.size(0)        # no GPU->CPU sync every step
             cnt += out.size(0)
-            if it % 20 == 0:
-                pbar.set_postfix(loss=f"{tot / max(cnt, 1):.4f}", best_val_f1=f"{max(best_f1, 0):.4f}")
+            if it % 50 == 0:
+                pbar.set_postfix(loss=f"{float(tot) / max(cnt, 1):.4f}", best_val_f1=f"{max(best_f1, 0):.4f}")
         pbar.close()
+        tot = float(tot)
         stop = False
-        if rank == 0:
+        do_eval = (epoch + 1) % args.eval_every == 0 or epoch + 1 == args.epochs
+        if rank == 0 and do_eval:
             vp, vy, _, vm = evaluate(raw, va_loader, val_data, seeds["va"], device, desc=f"ep {epoch + 1} val")
             vf1 = metrics(vp, vy)["f1"]
             history.append(dict(epoch=epoch, loss=tot / max(cnt, 1), val_f1=vf1))
@@ -630,9 +667,15 @@ def main():
                 f"(missing_val_seeds {vm})", rank)
             if args.patience and epoch - best_ep >= args.patience:
                 stop = True
+        if rank == 0 and not do_eval:
+            log(f"ep {epoch + 1}/{args.epochs} loss {tot / max(cnt, 1):.4f} (no validation this epoch)", rank)
+        if rank == 0:
             if (time.time() - t0) / 3600 > args.max_hours:
                 log("time limit reached", rank)
                 stop = True
+                if not os.path.exists(ckpt):           # never validated yet: keep the current weights
+                    torch.save(raw.state_dict(), ckpt)
+                    best_ep = epoch
         if bcast(stop):
             break
 

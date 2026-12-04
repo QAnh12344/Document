@@ -56,6 +56,10 @@ def main():
     ap.add_argument("--seeds", type=int, nargs="+", help="explicit seed list, e.g. 0 1 2 3 4")
     ap.add_argument("--dry_run", action="store_true")
     ap.add_argument("--extra", default="", help="extra args passed to train.py, e.g. '--epochs 60'")
+    ap.add_argument("--parallel", type=int, default=1,
+                    help="number of runs at the same time on ONE GPU (big GPUs such as B200/B300/H200: 4-8)")
+    ap.add_argument("--threads_per_run", type=int, default=None, help="CPU threads per run (default: cores / parallel)")
+    ap.add_argument("--status_every", type=int, default=300, help="seconds between status tables in parallel mode")
     a = ap.parse_args()
 
     if a.list or a.phase is None:
@@ -91,25 +95,123 @@ def main():
                     cmd += a.extra.split()
                 jobs.append((run, cmd))
 
-    print(f"Phase {a.phase}: {len(jobs)} runs to do")
+    print(f"Phase {a.phase}: {len(jobs)} runs to do (parallel={a.parallel})")
+    if a.dry_run:
+        for run, cmd in jobs:
+            print(f"{run}\n   {' '.join(cmd)}")
+        return
+    if not jobs:
+        return
+    prepare_caches(jobs, launcher, a)
+    if a.parallel <= 1:
+        run_sequential(jobs, a)
+    else:
+        run_parallel(jobs, a)
+
+
+def record_failure(a, run, cmd):
+    with open(os.path.join(a.out_dir, "failed_runs.txt"), "a") as f:
+        f.write(f"{run}\t{' '.join(cmd)}\n")
+
+
+def prepare_caches(jobs, launcher, a):
+    """Build data / descriptor caches once per (dataset, descriptor setting) BEFORE runs start,
+    so that parallel runs never compute the same cache at the same time."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from train import EXPERIMENTS
+        tag = lambda e: (EXPERIMENTS[e]["causal"], EXPERIMENTS[e]["temperature"], EXPERIMENTS[e]["clip"],
+                         EXPERIMENTS[e]["ftc_divide_np"]) if EXPERIMENTS[e]["causal"] else ("arrays",)
+    except Exception:
+        tag = lambda e: (e,)
+    seen = set()
+    for run, cmd in jobs:
+        ds, exp = cmd[cmd.index("--dataset") + 1], cmd[cmd.index("--exp") + 1]
+        key = (ds,) + tag(exp)
+        if key in seen:
+            continue
+        seen.add(key)
+        prep = [sys.executable] + [c for c in cmd[len(launcher):] if c != "--past_only"] + ["--prepare_only"]
+        print(f"[prepare cache] {ds} / {exp}", flush=True)
+        subprocess.call(prep)
+
+
+def run_sequential(jobs, a):
     durations, start_all = [], time.time()
     for i, (run, cmd) in enumerate(jobs, 1):
         done = i - 1
-        bar = "#" * int(30 * done / max(len(jobs), 1))
+        bar = "#" * int(30 * done / len(jobs))
         eta = f"{(sum(durations) / len(durations)) * (len(jobs) - done) / 3600:.1f}h" if durations else "?"
         print(f"\n{'=' * 78}\nPHASE {a.phase} PROGRESS [{bar:<30}] {done}/{len(jobs)} runs done | "
               f"elapsed {(time.time() - start_all) / 3600:.1f}h | ETA {eta}\n"
               f"NOW: {run}\n{' '.join(cmd)}\n{'=' * 78}", flush=True)
-        if a.dry_run:
-            continue
         t0 = time.time()
         rc = subprocess.call(cmd)
         durations.append(time.time() - t0)
         print(f"=== {run} finished: exit={rc} ({durations[-1] / 60:.1f} min)", flush=True)
         if rc != 0:
-            with open(os.path.join(a.out_dir, "failed_runs.txt"), "a") as f:
-                f.write(f"{run}\t{' '.join(cmd)}\n")
+            record_failure(a, run, cmd)
 
+
+def last_progress_line(path, nbytes=4096):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - nbytes))
+            txt = f.read().decode("utf-8", "ignore")
+    except OSError:
+        return ""
+    parts = [p.strip() for p in txt.replace("\r", "\n").split("\n") if p.strip()]
+    return parts[-1][:150] if parts else ""
+
+
+def run_parallel(jobs, a):
+    """Run several jobs at once on the same GPU. Each run writes its full output (tqdm included)
+    to runs/logs/<run>.log; this window prints a status table every --status_every seconds."""
+    log_dir = os.path.join(a.out_dir, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    threads = a.threads_per_run or max(1, (os.cpu_count() or 8) // a.parallel)
+    queue, running, durations, n_done, n_fail = list(jobs), [], [], 0, 0
+    start_all, last_status = time.time(), 0.0
+    print(f"logs: {log_dir}/<run>.log   (follow one with: tail -f {log_dir}/<run>.log)\n"
+          f"CPU threads per run: {threads}", flush=True)
+    while queue or running:
+        while queue and len(running) < a.parallel:
+            run, cmd = queue.pop(0)
+            env = dict(os.environ, OMP_NUM_THREADS=str(threads), MKL_NUM_THREADS=str(threads))
+            fh = open(os.path.join(log_dir, f"{run}.log"), "w")
+            proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env)
+            running.append(dict(run=run, cmd=cmd, proc=proc, fh=fh, t0=time.time()))
+            print(f"[{time.strftime('%H:%M:%S')}] START {run}", flush=True)
+        time.sleep(15)
+        for r in list(running):
+            rc = r["proc"].poll()
+            if rc is None:
+                continue
+            r["fh"].close()
+            running.remove(r)
+            durations.append(time.time() - r["t0"])
+            n_done += 1
+            if rc != 0:
+                n_fail += 1
+                record_failure(a, r["run"], r["cmd"])
+            print(f"[{time.strftime('%H:%M:%S')}] END   {r['run']} exit={rc} ({durations[-1] / 60:.1f} min)", flush=True)
+        if time.time() - last_status > a.status_every or (not queue and not running):
+            last_status = time.time()
+            total = len(jobs)
+            bar = "#" * int(30 * n_done / total)
+            if durations:
+                eta = sum(durations) / len(durations) * (total - n_done) / a.parallel / 3600
+                eta_s = f"{eta:.1f}h"
+            else:
+                eta_s = "?"
+            print(f"\n{'=' * 90}\nPHASE {a.phase} [{bar:<30}] done {n_done}/{total} (failed {n_fail}) | "
+                  f"running {len(running)} | queued {len(queue)} | elapsed {(time.time() - start_all) / 3600:.1f}h"
+                  f" | ETA {eta_s}", flush=True)
+            for r in running:
+                line = last_progress_line(os.path.join(log_dir, f"{r['run']}.log"))
+                print(f"  {r['run']:<40} {(time.time() - r['t0']) / 60:6.1f} min | {line}", flush=True)
+            print("=" * 90, flush=True)
 
 if __name__ == "__main__":
     main()
