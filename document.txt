@@ -1,3 +1,1176 @@
+pip install xgboost python-igraph leidenalg
+python exstraqt.py --csv data/Small_HI.csv --dataset Small_HI --seeds 0 1 2 3 4 5 6 7 8 9 --n_jobs 48
+
+
+
+
+
+#!/usr/bin/env python
+"""
+exstraqt.py - ExSTraQt baseline, ported from the OFFICIAL notebooks to plain Python (no Spark),
+on EXACTLY the same split as train.py.
+
+ExSTraQt: Tariq & Hassani, "Extracting Money Laundering Transactions from Quasi-Temporal Graph
+Representation", ACM SAC'26, arXiv 2604.02899. Official code: https://github.com/mhaseebtariq/exstraqt
+(ibm/2_model.ipynb, ibm/node_level_features.ipynb, ibm/generate_flow_features.ipynb, ibm/training.ipynb,
+common.py, communities.py, features.py).
+
+What is taken 1:1 from the official notebooks
+  * protocol: node features are recomputed per snapshot to prevent leakage
+      train rows <- graph(train), val rows <- graph(train+val), test rows <- graph(all)   (--scope snapshot)
+  * aggregated graph, weight W = A/S_src + A/R_dst, amount_weighted = A * W / max(W)
+  * Leiden: igraph directed graph, ModularityVertexPartition, n_iterations=100, weights=amount_weighted, seed
+  * 2-hop communities: undirected W, KEEP_TOP_N=100 neighbours per node, candidates = node + top + top-of-top,
+    personalized PageRank (directed=False, damping=0.95, weights=amount_weighted, prpack) on the induced
+    subgraph, keep members with rank/max(rank) >= 0.01, plus the node itself
+  * community features on the induced aggregated edges (Leiden: exploded to every member; 2-hop: per node)
+  * 1-hop features grouped by source (as_source) and by target (as_target), no graph features
+  * flows (generate_flow_features): TOP_N=50, NUM_HOPS=5, views as_source / as_target / as_passthrough /
+    as_passthrough_reverse, self loops removed, amounts capped by the node's total, per hop:
+    total, number_of_nodes, std_amounts, max_amounts, rel_transferred
+  * temporal flows: left = top-50 pairs per target, right = top-50 pairs per source (ranked by #transactions),
+    join left.target == right.source and left.ts <= right.ts, group (dispense, passthrough, sink),
+    amount = least(sum left, sum right); stats per role (sum, mean, median, max, std, distinct counts) + _cycle
+  * constant columns dropped; IsolationForest(n_estimators=1000, random_state=SEED).decision_function
+  * edge features per (source, target): total_amount, related_for, shares per source currency and per format
+  * transaction features: source/target currency, format, amount, inter_currency (+ target node features,
+    source node features with suffix _source, anomaly_scores_diff/min/max/mean)
+  * XGBoost exactly as training.ipynb: max_depth=6, scale_pos_weight=3, eta=0.3, subsample=1,
+    colsample_bytree=0.5, num_parallel_tree=10, aucpr, 100 rounds, early stopping 10 on validation,
+    LI-Small: eta=0.1, max_depth=5; LI-Medium: eta=0.2, scale_pos_weight=4, max_depth=5;
+    prediction with iteration_range=(0, best_iteration), F1 at threshold 0.5
+  * features are built ONCE (seed --feature_seed, official default 42); seeds only change XGBoost
+
+Reconstructed (features.py was pasted in chat, not available as file here): the exact list of statistics in
+generate_features() (counts, currencies, banks, turnover shares, credit/debit statistics, timestamp statistics,
+assortativity, degrees, diameters, density, biconnected components, articulation points, bank graph).
+Amounts are converted to a common currency (USD if --raw_csv gives currency names, otherwise the most
+frequent currency) with exchange rates estimated from the cross-currency transactions of the data.
+
+Split:
+  --split day   (default) day-based split of train.py / Multi-GNN  -> exp "exstraqt" / "exstraqt_full"
+  --split pct --pct 0.64 0.19 0.17   official percentage split, to check against the paper (80.89 F1)
+                                                                   -> exp "exstraqt_pct64_19_17"
+
+  pip install xgboost python-igraph leidenalg
+  python exstraqt.py --csv data/Small_HI.csv --dataset Small_HI --seeds 0 1 2 3 4 5 6 7 8 9 --n_jobs 64
+  python exstraqt.py --csv data/Small_HI.csv --dataset Small_HI --split pct --pct 0.64 0.19 0.17 --seeds 10 20 30 40 50
+"""
+import argparse
+import itertools
+import json
+import multiprocessing as mp
+import os
+import time
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+import sklearn.metrics as skm
+from sklearn.ensemble import IsolationForest
+
+try:
+    import xgboost as xgb
+except ImportError:
+    xgb = None
+try:
+    import igraph as ig
+except ImportError:
+    ig = None
+try:
+    import leidenalg as la
+except ImportError:
+    la = None
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
+
+KEEP_TOP_N = 100
+TOP_N = 50
+NUM_HOPS = 5
+PPR_DAMPING = 0.95
+PPR_MIN_REL = 0.01
+IF_TREES = 1000
+FEATURE_VERSION = "exq3"
+
+G = {}            # read-only globals shared with forked workers
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Split + metrics: identical to train.py
+# ---------------------------------------------------------------------------
+def temporal_split(ts, split_per=(0.6, 0.2, 0.2)):
+    n_days = int(ts.max() / 86400 + 1)
+    day_inds = [np.nonzero((ts >= d * 86400) & (ts < (d + 1) * 86400))[0] for d in range(n_days)]
+    d_ts = np.array([len(x) for x in day_inds])
+    best = None
+    for i, j in itertools.combinations(range(len(d_ts)), 2):
+        tot = [d_ts[:i].sum(), d_ts[i:j].sum(), d_ts[j:].sum()]
+        s = sum(tot)
+        sc = max(abs(v / s - t) / t for v, t in zip(tot, split_per))
+        if best is None or sc < best[0]:
+            best = (sc, i, j)
+    _, i, j = best
+    cat = lambda r: np.concatenate([day_inds[d] for d in r]) if len(r) else np.empty(0, int)
+    return cat(range(i)), cat(range(i, j)), cat(range(j, len(d_ts)))
+
+
+def pct_split(ts, pct):
+    """Official 2_model.ipynb: sort by timestamp, cut at floor(n*TRAIN), +floor(n*VALIDATION)."""
+    order = np.argsort(ts, kind="stable")
+    n = len(order)
+    a = int(np.floor(n * pct[0]))
+    b = a + int(np.floor(n * pct[1]))
+    return np.sort(order[:a]), np.sort(order[a:b]), np.sort(order[b:])
+
+
+def metrics(prob, y, thr=0.5):
+    pred = prob > thr
+    pr, rc, _ = skm.precision_recall_curve(y, prob)
+    out = dict(thr=float(thr), f1=float(skm.f1_score(y, pred, zero_division=0)),
+               precision=float(skm.precision_score(y, pred, zero_division=0)),
+               recall=float(skm.recall_score(y, pred, zero_division=0)),
+               pr_auc=float(skm.auc(rc, pr)), ap=float(skm.average_precision_score(y, prob)),
+               n=int(len(y)), n_pos=int(y.sum()))
+    for q in (0.8, 0.9):
+        ok = pr >= q
+        out[f"recall_at_p{int(q * 100)}"] = float(rc[ok].max()) if ok.any() else 0.0
+    ys = y[np.argsort(-prob, kind="stable")]
+    for frac in (0.0005, 0.001, 0.002, 0.005):
+        k = max(1, int(round(frac * len(y))))
+        out[f"prec_at_{frac}"] = float(ys[:k].sum() / k)
+        out[f"rec_at_{frac}"] = float(ys[:k].sum() / max(1, y.sum()))
+    return out
+
+
+def best_threshold(prob, y):
+    pr, rc, th = skm.precision_recall_curve(y, prob)
+    f1 = 2 * pr[:-1] * rc[:-1] / np.clip(pr[:-1] + rc[:-1], 1e-12, None)
+    return float(th[int(np.argmax(f1))])
+
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+def _codes(x):
+    """Integer codes for a column (already integer in the Multi-GNN formatted csv)."""
+    if np.issubdtype(np.asarray(x).dtype, np.integer):
+        return np.asarray(x).astype(np.int64), None
+    cat = pd.Categorical(x)
+    return cat.codes.astype(np.int64), list(cat.categories)
+
+
+def exchange_rates(cs, a_s, cr, a_r, ref, K):
+    """rate[c] = units of currency c per 1 unit of the reference currency, estimated from transactions
+    paid in one currency and received in another (IBM AML uses fixed rates)."""
+    m = (cs != cr) & (a_s > 0) & (a_r > 0)
+    pairs = (pd.DataFrame(dict(a=cs[m], b=cr[m], r=a_r[m] / a_s[m]))
+             .groupby(["a", "b"])["r"].median())
+    rate = np.full(K, np.nan)
+    rate[ref] = 1.0
+    for _ in range(K + 1):
+        changed = False
+        for (a, b), r in pairs.items():
+            if np.isnan(rate[b]) and not np.isnan(rate[a]):
+                rate[b] = rate[a] * r
+                changed = True
+            elif np.isnan(rate[a]) and not np.isnan(rate[b]):
+                rate[a] = rate[b] / r
+                changed = True
+        if not changed:
+            break
+    if np.isnan(rate).any():
+        log(f"WARNING: no exchange rate for currencies {np.flatnonzero(np.isnan(rate)).tolist()} -> rate 1")
+        rate[np.isnan(rate)] = 1.0
+    return rate
+
+
+def load(args):
+    df = pd.read_csv(args.csv)
+    ts_abs = df["Timestamp"].to_numpy()
+    T = dict(src=df["from_id"].to_numpy().astype(np.int64), dst=df["to_id"].to_numpy().astype(np.int64),
+             t=(ts_abs - ts_abs.min()).astype(np.int64), y=df["Is Laundering"].to_numpy().astype(np.int64))
+    a_r = df["Amount Received"].to_numpy().astype(np.float64)
+    a_s = df["Amount Sent"].to_numpy().astype(np.float64) if "Amount Sent" in df else a_r.copy()
+    cr, cr_names = _codes(df["Received Currency"].to_numpy())
+    cs, _ = _codes(df["Sent Currency"].to_numpy()) if "Sent Currency" in df else (cr.copy(), None)
+    fmt, _ = _codes(df["Payment Format"].to_numpy())
+    K = int(max(cs.max(), cr.max())) + 1
+
+    ref, ref_name = None, None
+    sb = db = None
+    if "From Bank" in df.columns and "To Bank" in df.columns:
+        sb, db = df["From Bank"].to_numpy(), df["To Bank"].to_numpy()
+    if args.raw_csv:
+        raw = pd.read_csv(args.raw_csv)
+        ok = len(raw) == len(df) and np.allclose(raw["Amount Received"].to_numpy(), a_r, rtol=1e-6, atol=1e-6)
+        if ok:
+            sb, db = raw["From Bank"].to_numpy(), raw["To Bank"].to_numpy()
+            usd = raw["Receiving Currency"].to_numpy() == "US Dollar"
+            if usd.any():
+                ref, ref_name = int(np.bincount(cr[usd]).argmax()), "US Dollar"
+            log(f"raw csv: banks attached, reference currency code {ref} = {ref_name}")
+        else:
+            log("WARNING: --raw_csv rows do not line up with --csv (length/amounts differ): banks NOT used")
+    if ref is None:
+        ref = int(np.bincount(cr, minlength=K).argmax())
+        ref_name = cr_names[ref] if cr_names else f"code {ref} (most frequent)"
+    rate = exchange_rates(cs, a_s, cr, a_r, ref, K)
+    T.update(amt=a_r / rate[cr], samt=a_s, cs=cs, cr=cr, fmt=fmt, K_cur=K, K_fmt=int(fmt.max()) + 1)
+    if sb is not None:
+        allb = pd.Categorical(np.r_[sb, db])
+        T["sb"], T["db"] = allb.codes[:len(sb)].astype(np.int64), allb.codes[len(sb):].astype(np.int64)
+    T["N"] = int(max(T["src"].max(), T["dst"].max())) + 1
+    log(f"amounts converted to {ref_name}; {K} currencies, {T['K_fmt']} payment formats, "
+        f"banks {'yes' if 'sb' in T else 'no (pass --raw_csv for bank features)'}")
+    return T
+
+
+# ---------------------------------------------------------------------------
+# Small vectorised helpers
+# ---------------------------------------------------------------------------
+def group_starts(k):
+    if len(k) == 0:
+        return np.empty(0, np.int64)
+    return np.r_[0, np.flatnonzero(k[1:] != k[:-1]) + 1]
+
+
+def csr_index(keys, n):
+    order = np.argsort(keys, kind="stable")
+    ptr = np.r_[0, np.cumsum(np.bincount(keys, minlength=n))].astype(np.int64)
+    return ptr, order
+
+
+def gather(ptr, order, ids):
+    """concatenation of order[ptr[i]:ptr[i+1]] for i in ids."""
+    ids = np.asarray(ids, dtype=np.int64)
+    lens = ptr[ids + 1] - ptr[ids]
+    tot = int(lens.sum())
+    if tot == 0:
+        return np.empty(0, np.int64)
+    starts = np.repeat(ptr[ids], lens)
+    offs = np.arange(tot) - np.repeat(np.cumsum(lens) - lens, lens)
+    return order[starts + offs]
+
+
+def topn(key, val, n):
+    """indices of the n largest `val` per `key` (ties: original order)."""
+    order = np.lexsort((-val, key))
+    k = key[order]
+    first = group_starts(k)
+    rank = np.arange(len(k)) - np.repeat(first, np.diff(np.r_[first, len(k)]))
+    return order[rank < n]
+
+
+def safe_div(a, b):
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    out = np.full(np.broadcast(a, b).shape, np.nan)
+    np.divide(a, b, out=out, where=b != 0)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# generate_features (features.py): one community / one 1-hop group = a set of aggregated edge rows
+# ---------------------------------------------------------------------------
+def _stats(x, prefix, out):
+    n = len(x)
+    out[prefix + "max"] = float(x.max()) if n else np.nan
+    out[prefix + "mean"] = float(x.mean()) if n else np.nan
+    out[prefix + "median"] = float(np.median(x)) if n else np.nan
+    out[prefix + "std"] = float(x.std(ddof=1)) if n > 1 else np.nan
+
+
+def _wmedian(v, w):
+    o = np.argsort(v, kind="stable")
+    cw = np.cumsum(w[o])
+    if cw[-1] <= 0:
+        return np.nan
+    return float(v[o][min(np.searchsorted(cw, cw[-1] / 2.0), len(v) - 1)])
+
+
+def _pearson(x, y):
+    if len(x) < 2:
+        return np.nan
+    x = x.astype(np.float64)
+    y = y.astype(np.float64)
+    sx, sy = x.std(), y.std()
+    if sx == 0 or sy == 0:
+        return np.nan
+    return float(((x - x.mean()) * (y - y.mean())).mean() / (sx * sy))
+
+
+GRAPH_KEYS = ["assortativity_directed", "assortativity_undirected", "max_degree", "max_in_degree",
+              "max_out_degree", "diameter_directed", "diameter_undirected", "density",
+              "num_biconnected_components", "num_articulation_points"]
+BANK_GRAPH_KEYS = ["bank_num_nodes", "bank_num_edges", "bank_density", "bank_max_degree"]
+
+
+def graph_feats(s, d, sb, db):
+    out = {k: np.nan for k in GRAPH_KEYS}
+    NN = G["N"]
+    if len(s):
+        pairs = np.unique(s * NN + d)
+        ps, pd_ = pairs // NN, pairs % NN
+        nodes = np.unique(np.r_[ps, pd_])
+        n = len(nodes)
+        u, v = np.searchsorted(nodes, ps), np.searchsorted(nodes, pd_)
+        indeg, outdeg = np.bincount(v, minlength=n), np.bincount(u, minlength=n)
+        deg = indeg + outdeg
+        out["max_degree"], out["max_in_degree"], out["max_out_degree"] = deg.max(), indeg.max(), outdeg.max()
+        nl = int((u != v).sum())
+        out["density"] = nl / (n * (n - 1)) if n > 1 else np.nan
+        cap = G["diam_max_nodes"]
+        if ig is not None:
+            gr = ig.Graph(n=n, edges=np.column_stack([u, v]).tolist(), directed=True)
+            out["assortativity_directed"] = gr.assortativity_degree(directed=True)
+            out["assortativity_undirected"] = gr.assortativity_degree(directed=False)
+            if n <= cap:
+                out["diameter_directed"] = gr.diameter(directed=True, unconn=True)
+                out["diameter_undirected"] = gr.diameter(directed=False, unconn=True)
+            gu = gr.as_undirected(mode="collapse")
+            gu.simplify()
+            out["num_biconnected_components"] = len(gu.biconnected_components())
+            out["num_articulation_points"] = len(gu.articulation_points())
+        else:
+            import networkx as nx
+            from scipy.sparse.csgraph import shortest_path
+            out["assortativity_directed"] = _pearson(outdeg[u], indeg[v])
+            out["assortativity_undirected"] = _pearson(np.r_[deg[u], deg[v]], np.r_[deg[v], deg[u]])
+            if n <= min(cap, 3000):
+                A = sp.csr_matrix((np.ones(len(u)), (u, v)), shape=(n, n))
+                for key, directed in (("diameter_directed", True), ("diameter_undirected", False)):
+                    D = shortest_path(A, directed=directed, unweighted=True)
+                    fin = D[np.isfinite(D)]
+                    out[key] = float(fin.max()) if len(fin) else 0.0
+            Gu = nx.Graph()
+            Gu.add_edges_from(zip(u[u != v].tolist(), v[u != v].tolist()))
+            out["num_biconnected_components"] = sum(1 for _ in nx.biconnected_components(Gu))
+            out["num_articulation_points"] = sum(1 for _ in nx.articulation_points(Gu))
+        for k in ("assortativity_directed", "assortativity_undirected"):
+            out[k] = float(out[k]) if out[k] is not None and np.isfinite(out[k]) else np.nan
+    if G["has_bank"]:
+        for k in BANK_GRAPH_KEYS:
+            out[k] = np.nan
+        if len(s):
+            NB = G["NB"]
+            bp = np.unique(sb * NB + db)
+            bs, bd = bp // NB, bp % NB
+            bn = np.unique(np.r_[bs, bd])
+            nb_ = len(bn)
+            out["bank_num_nodes"], out["bank_num_edges"] = nb_, len(bp)
+            out["bank_density"] = int((bs != bd).sum()) / (nb_ * (nb_ - 1)) if nb_ > 1 else np.nan
+            out["bank_max_degree"] = np.bincount(np.searchsorted(bn, np.r_[bs, bd]), minlength=nb_).max()
+    return out
+
+
+def gen_feats(rows, graph):
+    out = {}
+    s, d = G["as"][rows], G["ad"][rows]
+    us, ud = np.unique(s), np.unique(d)
+    both = np.intersect1d(us, ud, assume_unique=True).size
+    out.update(num_sources=len(us), num_targets=len(ud), num_source_or_target=len(us) + len(ud) - both,
+               num_source_and_target=both, num_source_only=len(us) - both, num_target_only=len(ud) - both)
+    out["num_transactions"] = float(G["antx"][rows].sum())
+    cur = G["acur"][rows]
+    out["num_currencies"] = np.unique(cur).size
+    sb = db = None
+    if G["has_bank"]:
+        sb, db = G["asb"][rows], G["adb"][rows]
+        out["num_source_banks"], out["num_target_banks"] = np.unique(sb).size, np.unique(db).size
+        out["num_banks"] = np.unique(np.r_[sb, db]).size
+    a, sa, aw = G["aamt"][rows], G["asamt"][rows], G["aaw"][rows]
+    turnover = float(a.sum())
+    out["turnover"] = turnover
+    K = G["K_cur"]
+    sh = np.bincount(cur, a, K) / turnover if turnover > 0 else np.full(K, np.nan)
+    for k in range(K):
+        out[f"turnover_share_cur{k}"] = sh[k]
+    _stats(a, "edge_amount_", out)
+    _stats(aw, "edge_amount_weighted_", out)
+    _stats(sa, "edge_source_amount_", out)
+    inv_d, inv_s = np.searchsorted(ud, d), np.searchsorted(us, s)
+    _stats(np.bincount(inv_d, a, len(ud)), "credit_", out)
+    _stats(np.bincount(inv_d, aw, len(ud)), "credit_weighted_", out)
+    _stats(np.bincount(inv_s, a, len(us)), "debit_", out)
+    _stats(np.bincount(inv_s, aw, len(us)), "debit_weighted_", out)
+    idx = gather(G["tptr"], G["tord"], rows)
+    for k in ("ts_range", "ts_std", "ts_weighted_mean", "ts_weighted_median", "ts_weighted_std"):
+        out[k] = np.nan
+    if len(idx):
+        ts, ta = G["tts"][idx], G["tamt"][idx]
+        chi = (ts - ts.min()).astype(np.float64)
+        out["ts_range"] = float(chi.max())
+        out["ts_std"] = float(chi.std(ddof=1)) if len(chi) > 1 else np.nan
+        W = ta.sum()
+        if W > 0:
+            m = float((ta * chi).sum() / W)
+            out["ts_weighted_mean"] = m
+            out["ts_weighted_median"] = _wmedian(chi, ta)
+            out["ts_weighted_std"] = float(np.sqrt((ta * (chi - m) ** 2).sum() / W))
+    if graph:
+        out.update(graph_feats(s, d, sb, db))
+    return out
+
+
+def induced_rows(members):
+    rows = gather(G["optr"], G["oord"], members)
+    mask = G["mask"]
+    mask[members] = True
+    keep = mask[G["ad"][rows]]
+    mask[members] = False
+    return rows[keep]
+
+
+def two_hop_members(v):
+    tp, ti = G["top_ptr"], G["top_idx"]
+    nb = ti[tp[v]:tp[v + 1]]
+    cand = np.unique(np.r_[v, nb, gather(tp, ti, nb)])
+    pos = int(np.searchsorted(cand, v))
+    if len(cand) == 1:
+        return cand
+    if G["ig_ppr"] is not None:
+        sub = G["ig_ppr"].induced_subgraph(cand.tolist())
+        pr = np.asarray(sub.personalized_pagerank(directed=False, damping=PPR_DAMPING, reset_vertices=[pos],
+                                                  weights="w", implementation="prpack"))
+    else:
+        S = G["Wu"][cand][:, cand].tocsr()
+        deg = np.asarray(S.sum(1)).ravel()
+        with np.errstate(divide="ignore"):
+            inv = np.where(deg > 0, 1.0 / np.where(deg > 0, deg, 1.0), 0.0)
+        Pt = (sp.diags(inv) @ S).T.tocsr()
+        e = np.zeros(len(cand))
+        e[pos] = 1.0
+        x = e.copy()
+        dang = deg <= 0
+        for _ in range(400):
+            xn = (1 - PPR_DAMPING) * e + PPR_DAMPING * (Pt @ x + x[dang].sum() * e)
+            if np.abs(xn - x).sum() < 1e-10:
+                x = xn
+                break
+            x = xn
+        pr = x
+    if not np.isfinite(pr).all() or pr.max() <= 0:
+        return np.array([v])
+    keep = pr / pr.max() >= PPR_MIN_REL
+    return np.union1d(cand[keep], [v])
+
+
+def _work(batch):
+    kind, items = batch
+    res = []
+    for x in items:
+        if kind == "src":
+            f = gen_feats(G["oord"][G["optr"][x]:G["optr"][x + 1]], False)
+        elif kind == "tgt":
+            f = gen_feats(G["iord"][G["iptr"][x]:G["iptr"][x + 1]], False)
+        elif kind == "leiden":
+            f = gen_feats(induced_rows(x), True)
+        elif kind == "2hop":
+            f = gen_feats(induced_rows(two_hop_members(x)), True)
+        else:
+            raise ValueError(kind)
+        res.append(np.fromiter(f.values(), dtype=np.float64, count=len(f)))
+    return np.asarray(res, dtype=np.float32).reshape(len(items), -1)
+
+
+def run_pool(batches, n_jobs, desc, total_items):
+    out = []
+    bar = tqdm(total=total_items, desc=desc, mininterval=G.get("tqdm_interval", 30), unit="it") if tqdm else None
+    t0 = time.time()
+    if n_jobs <= 1:
+        it = map(_work, batches)
+        pool = None
+    else:
+        pool = mp.get_context("fork").Pool(n_jobs)
+        it = pool.imap(_work, batches, chunksize=1)
+    done = 0
+    for (kind, items), r in zip(batches, it):
+        out.append(r)
+        done += len(items)
+        if bar:
+            bar.update(len(items))
+    if pool:
+        pool.close()
+        pool.join()
+    if bar:
+        bar.close()
+    log(f"   {desc}: {total_items} groups in {(time.time() - t0) / 60:.1f} min")
+    return np.concatenate(out, 0) if out else np.empty((0, 0), np.float32)
+
+
+def batched(kind, items, size):
+    return [(kind, items[i:i + size]) for i in range(0, len(items), size)]
+
+
+# ---------------------------------------------------------------------------
+# Flows (generate_flow_features.ipynb)
+# ---------------------------------------------------------------------------
+def _join(drv_key, drv_jc, drv_a, drv_other, L_ptr, L_ord, L_other, L_a, budget):
+    """Yield joined chunks (other_from_driver, other_from_lookup, min amount) with all rows of one key
+    in the same chunk; driver rows must be sorted by drv_key."""
+    lens = L_ptr[drv_jc + 1] - L_ptr[drv_jc]
+    starts = group_starts(drv_key)
+    bounds = np.r_[starts, len(drv_key)]
+    cum = np.r_[0, np.cumsum(lens)]
+    i = 0
+    while i < len(starts):
+        j = i + 1
+        while j < len(starts) and cum[bounds[j + 1]] - cum[bounds[i]] <= budget:
+            j += 1
+        lo, hi = bounds[i], bounds[j]
+        jc = drv_jc[lo:hi]
+        m = gather(L_ptr, L_ord, jc)
+        rep = np.repeat(np.arange(lo, hi), lens[lo:hi])
+        yield drv_other[rep], drv_key[rep], L_other[m], np.minimum(drv_a[rep], L_a[m])
+        i = j
+
+
+def flow_view(s, d, A, N, pov, totals, has_total, check, top_n=TOP_N, hops=NUM_HOPS, budget=30_000_000):
+    """One call of get_communities + construct_global_features. Returns dict of [N] arrays."""
+    nl = s != d
+    s, d, A = s[nl], d[nl], A[nl]
+    key = s if pov == "source" else d
+    m = check[key]
+    s, d, A = s[m], d[m], A[m]
+    sel = topn(s if pov == "source" else d, A, top_n)
+    s1, d1 = s[sel], d[sel]
+    k1 = s1 if pov == "source" else d1
+    a1 = np.minimum(A[sel], totals[k1])
+    F = {"total": np.where(has_total, totals, np.nan)}
+
+    def hop_stats(h, k, a):
+        cnt = np.bincount(k, minlength=N).astype(np.float64)
+        tot = np.bincount(k, a, minlength=N)
+        mean = safe_div(tot, cnt)
+        dev = a - (mean[k] if len(k) else 0.0)
+        std = np.sqrt(safe_div(np.bincount(k, dev * dev, minlength=N), cnt))
+        mx = np.full(N, -np.inf)
+        np.maximum.at(mx, k, a)
+        has = cnt > 0
+        F[f"flow_hop_{h}_total"] = np.where(has, tot, np.nan)
+        F[f"flow_hop_{h}_number_of_nodes"] = np.where(has, cnt, np.nan)
+        F[f"flow_hop_{h}_std_amounts"] = np.where(has, std, np.nan)
+        F[f"flow_hop_{h}_max_amounts"] = np.where(has, mx, np.nan)
+        F[f"flow_hop_{h}_rel_transferred"] = np.where(has_total, safe_div(F[f"flow_hop_{h}_total"], totals), np.nan)
+
+    hop_stats(1, k1, a1)
+    if pov == "source":
+        L_ptr, L_ord = csr_index(s1, N)            # lookup level_1st by its source
+    else:
+        L_ptr, L_ord = csr_index(d1, N)            # driver = level_1st sorted by target
+    ps, pd_, pa = s1, d1, a1
+    for h in range(2, hops + 1):
+        news, newd, newa = [], [], []
+        if pov == "source":
+            o = np.argsort(ps, kind="stable")
+            gen = _join(ps[o], pd_[o], pa[o], ps[o], L_ptr, L_ord, d1, a1, budget)
+        else:
+            P_ptr, P_ord = csr_index(pd_, N)       # previous level by its target
+            o = L_ord
+            gen = _join(d1[o], s1[o], a1[o], d1[o], P_ptr, P_ord, ps, pa, budget)
+        for x_drv, _k, x_lk, amt in gen:
+            if pov == "source":
+                ns, nd = x_drv, x_lk
+            else:
+                ns, nd = x_lk, x_drv
+            keep = ns != nd
+            ns, nd, amt = ns[keep], nd[keep], amt[keep]
+            if len(ns) == 0:
+                continue
+            code = ns * N + nd
+            uc, inv = np.unique(code, return_inverse=True)
+            asum = np.bincount(inv, amt)
+            ns, nd = uc // N, uc % N
+            kk = ns if pov == "source" else nd
+            sel = topn(kk, asum, top_n)
+            ns, nd, kk = ns[sel], nd[sel], kk[sel]
+            news.append(ns)
+            newd.append(nd)
+            newa.append(np.minimum(asum[sel], totals[kk]))
+        if news:
+            ps, pd_, pa = np.concatenate(news), np.concatenate(newd), np.concatenate(newa)
+        else:
+            ps = pd_ = np.empty(0, np.int64)
+            pa = np.empty(0)
+        hop_stats(h, ps if pov == "source" else pd_, pa)
+    return F
+
+
+def flow_features(s, d, A, N, present, n_hops):
+    ts = np.bincount(s, A, N)
+    tr = np.bincount(d, A, N)
+    is_src = np.bincount(s, minlength=N) > 0
+    is_tgt = np.bincount(d, minlength=N) > 0
+    is_pass = is_src & is_tgt
+    out = {}
+    views = [("comm_as_source", "source", ts, is_src, is_src),
+             ("comm_as_target", "target", tr, is_tgt, is_tgt),
+             ("comm_as_passthrough", "source", tr, is_tgt, is_pass),
+             ("comm_as_passthrough_reverse", "target", ts, is_src, is_pass)]
+    for name, pov, tot, has_tot, check in views:
+        t0 = time.time()
+        F = flow_view(s, d, A, N, pov, tot, has_tot, check, hops=n_hops)
+        for k, v in F.items():
+            out[f"{name}_{k}"] = v
+        log(f"   flows {name}: {(time.time() - t0):.0f} s")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Temporal flows (node_level_features.ipynb)
+# ---------------------------------------------------------------------------
+def _tflow_one(b, block=50_000):
+    lp, lo = G["tl_ptr"], G["tl_ord"]
+    rp, ro = G["tr_ptr"], G["tr_ord"]
+    L = lo[lp[b]:lp[b + 1]]                  # left transactions into b, sorted by time
+    R = ro[rp[b]:rp[b + 1]]                  # right transactions out of b, sorted by time
+    if len(L) == 0 or len(R) == 0:
+        return None
+    src, dst, t, a = G["t_src"], G["t_dst"], G["t_t"], G["t_amt"]
+    tl, al = t[L], a[L]
+    tr, ar = t[R], a[R]
+    la_, pl = np.unique(src[L], return_inverse=True)       # left pair = (dispense, b)
+    lc_, pr_ = np.unique(dst[R], return_inverse=True)      # right pair = (b, sink)
+    nL, nR = len(la_), len(lc_)
+    suff = np.zeros((len(R) + 1, nR))                      # suff[k, q] = #right rows of pair q with index >= k
+    suff[np.arange(len(R)), pr_] = 1.0
+    suff = np.cumsum(suff[::-1], 0)[::-1]
+    pref = np.zeros((len(L) + 1, nL))                      # pref[k, p] = #left rows of pair p with index < k
+    pref[np.arange(1, len(L) + 1), pl] = 1.0
+    pref = np.cumsum(pref, 0)
+    count = np.zeros((nL, nR))
+    left_sum = np.zeros((nL, nR))
+    right_sum = np.zeros((nR, nL))
+    for i in range(0, len(L), block):                      # joined rows (i, j): t_left <= t_right
+        c = suff[np.searchsorted(tr, tl[i:i + block], "left")]
+        np.add.at(count, pl[i:i + block], c)
+        np.add.at(left_sum, pl[i:i + block], al[i:i + block, None] * c)
+    for j in range(0, len(R), block):
+        c = pref[np.searchsorted(tl, tr[j:j + block], "right")]
+        np.add.at(right_sum, pr_[j:j + block], ar[j:j + block, None] * c)
+    ii, jj = np.nonzero(count > 0)
+    if len(ii) == 0:
+        return None
+    return la_[ii], np.full(len(ii), b), lc_[jj], np.minimum(left_sum[ii, jj], right_sum.T[ii, jj])
+
+
+def _tflow_batch(bs):
+    parts = [r for r in map(_tflow_one, bs) if r is not None]
+    if not parts:
+        return None
+    return tuple(np.concatenate([p[i] for p in parts]) for i in range(4))
+
+
+def temporal_flows(src, dst, t, amt, N, n_jobs):
+    pair = src * N + dst
+    uc, inv, cnt = np.unique(pair, return_inverse=True, return_counts=True)
+    ps, pd_ = uc // N, uc % N
+    order = np.argsort(-cnt, kind="stable")                 # edges_totals.sort_values(count, desc)
+    left_pairs = np.zeros(len(uc), bool)
+    right_pairs = np.zeros(len(uc), bool)
+    left_pairs[order[topn(pd_[order], -np.arange(len(order), dtype=float), TOP_N)]] = True
+    right_pairs[order[topn(ps[order], -np.arange(len(order), dtype=float), TOP_N)]] = True
+    Lm = left_pairs[inv]
+    Rm = right_pairs[inv]
+    Li = np.flatnonzero(Lm)
+    Ri = np.flatnonzero(Rm)
+    Li = Li[np.lexsort((t[Li], dst[Li]))]
+    Ri = Ri[np.lexsort((t[Ri], src[Ri]))]
+    G.update(t_src=src, t_dst=dst, t_t=t, t_amt=amt,
+             tl_ptr=np.r_[0, np.cumsum(np.bincount(dst[Li], minlength=N))], tl_ord=Li,
+             tr_ptr=np.r_[0, np.cumsum(np.bincount(src[Ri], minlength=N))], tr_ord=Ri)
+    bs = np.flatnonzero((np.diff(G["tl_ptr"]) > 0) & (np.diff(G["tr_ptr"]) > 0))
+    # heavy passthroughs first for load balance
+    w = np.diff(G["tl_ptr"])[bs] * np.diff(G["tr_ptr"])[bs]
+    bs = bs[np.argsort(-w, kind="stable")]
+    batches = [bs[i:i + 512] for i in range(0, len(bs), 512)]
+    t0 = time.time()
+    parts = []
+    if n_jobs > 1:
+        with mp.get_context("fork").Pool(n_jobs) as pool:
+            it = pool.imap_unordered(_tflow_batch, batches)
+            if tqdm:
+                it = tqdm(it, total=len(batches), desc="temporal flows", mininterval=G.get("tqdm_interval", 30))
+            parts = [p for p in it if p is not None]
+    else:
+        parts = [p for p in map(_tflow_batch, batches) if p is not None]
+    if parts:
+        q = pd.DataFrame(dict(dispense=np.concatenate([p[0] for p in parts]),
+                              passthrough=np.concatenate([p[1] for p in parts]),
+                              sink=np.concatenate([p[2] for p in parts]),
+                              amount=np.concatenate([p[3] for p in parts])))
+    else:
+        q = pd.DataFrame(dict(dispense=[], passthrough=[], sink=[], amount=[]))
+    log(f"   temporal flows: {len(q)} (dispense, passthrough, sink) triples in {(time.time() - t0) / 60:.1f} min")
+    out = {}
+
+    def agg(df, role, suffix):
+        g = df.groupby(role)["amount"]
+        st = pd.DataFrame(dict(amount_sum=g.sum(), amount_mean=g.mean(), amount_median=g.median(),
+                               amount_max=g.max(), amount_std=g.std(ddof=1)))
+        for r2 in ("dispense", "passthrough", "sink"):
+            st[f"{r2}_count"] = (df.groupby(role)[r2].nunique() if r2 != role
+                                 else df.groupby(role).size().clip(upper=1))
+        for c in st.columns:
+            arr = np.full(N, np.nan)
+            arr[st.index.to_numpy(dtype=np.int64)] = st[c].to_numpy(dtype=np.float64)
+            out[f"flow_{role}_{c}{suffix}"] = arr
+
+    cyc = q[q["dispense"] == q["sink"]]
+    for role in ("dispense", "passthrough", "sink"):
+        agg(q, role, "")
+        agg(cyc, role, "_cycle")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Node-level features of one snapshot (node_level_features.ipynb) + edge features (2_model.ipynb)
+# ---------------------------------------------------------------------------
+def snapshot_features(T, rows, args):
+    """Returns (NF [N, F] float32 with NaN for absent nodes, names) BEFORE anomaly detection,
+    and the edge-feature table of the snapshot."""
+    N = T["N"]
+    src, dst, amt, samt, t, cs = (T[k][rows] for k in ("src", "dst", "amt", "samt", "t", "cs"))
+    has_bank = "sb" in T
+    present = np.zeros(N, bool)
+    present[src] = True
+    present[dst] = True
+    F = {}
+    t_all = time.time()
+
+    # aggregated graph (source, target) + weights
+    pair = src * N + dst
+    up, pinv = np.unique(pair, return_inverse=True)
+    s, d = up // N, up % N
+    A = np.bincount(pinv, amt)
+    S = np.bincount(s, A, N)
+    R = np.bincount(d, A, N)
+    W = safe_div(A, S[s]) + safe_div(A, R[d])
+    W = np.nan_to_num(W)
+    aw = A * (W / W.max()) if W.max() > 0 else A * 0
+    log(f"   aggregated graph: {present.sum()} nodes, {len(up)} edges")
+
+    # flows on the aggregated graph
+    F.update(flow_features(s, d, A, N, present, args.hops))
+
+    # data_graph_agg: (source, target, source_bank, target_bank, source_currency)
+    sb = T["sb"][rows] if has_bank else np.zeros(len(rows), np.int64)
+    db = T["db"][rows] if has_bank else np.zeros(len(rows), np.int64)
+    korder = np.lexsort((cs, db, sb, dst, src))
+    ks = np.c_[src[korder], dst[korder], sb[korder], db[korder], cs[korder]]
+    st = np.r_[0, np.flatnonzero((ks[1:] != ks[:-1]).any(1)) + 1]
+    gid = np.empty(len(rows), np.int64)
+    gid[korder] = np.repeat(np.arange(len(st)), np.diff(np.r_[st, len(rows)]))
+    ng = len(st)
+    a_s, a_d = ks[st, 0], ks[st, 1]
+    a_pair = np.searchsorted(up, a_s * N + a_d)
+    a_amt = np.bincount(gid, amt, ng)
+    a_aw = a_amt * (W[a_pair] / W.max()) if W.max() > 0 else np.zeros(ng)
+    G.clear()
+    G.update(N=N, has_bank=has_bank, NB=int(max(T["sb"].max(), T["db"].max())) + 1 if has_bank else 1,
+             K_cur=T["K_cur"], diam_max_nodes=args.diam_max_nodes, tqdm_interval=args.tqdm_interval,
+             **{"as": a_s, "ad": a_d, "asb": ks[st, 2], "adb": ks[st, 3], "acur": ks[st, 4],
+                "antx": np.bincount(gid, minlength=ng).astype(np.float64), "aamt": a_amt,
+                "asamt": np.bincount(gid, samt, ng), "aaw": a_aw})
+    G["tptr"], G["tord"] = np.r_[0, np.cumsum(np.bincount(gid, minlength=ng))], korder
+    G["tts"], G["tamt"] = t, amt
+    G["optr"], G["oord"] = csr_index(a_s, N)
+    G["iptr"], G["iord"] = csr_index(a_d, N)
+    G["mask"] = np.zeros(N, bool)
+    log(f"   data_graph_agg: {ng} rows")
+
+    # Leiden (directed, amount_weighted, ModularityVertexPartition, n_iterations=100, seed)
+    t0 = time.time()
+    nodes = np.flatnonzero(present)
+    loc = np.full(N, -1)
+    loc[nodes] = np.arange(len(nodes))
+    if ig is not None and la is not None:
+        gl = ig.Graph(n=len(nodes), edges=np.column_stack([loc[s], loc[d]]).tolist(), directed=True)
+        gl.es["w"] = aw.tolist()
+        part = la.find_partition(gl, la.ModularityVertexPartition, n_iterations=100, weights="w",
+                                 seed=args.feature_seed)
+        memb_local = np.asarray(part.membership)
+        algo = "leiden"
+    else:
+        import networkx as nx
+        Gd = nx.DiGraph()
+        Gd.add_nodes_from(range(len(nodes)))
+        Gd.add_weighted_edges_from(zip(loc[s].tolist(), loc[d].tolist(), aw.tolist()))
+        memb_local = np.empty(len(nodes), np.int64)
+        for cid, cs_ in enumerate(nx.community.louvain_communities(Gd, weight="weight", seed=args.feature_seed)):
+            memb_local[list(cs_)] = cid
+        algo = "louvain-networkx (install python-igraph leidenalg!)"
+    comm_order = np.argsort(memb_local, kind="stable")
+    cst = group_starts(memb_local[comm_order])
+    comms = [nodes[comm_order[a:b]] for a, b in zip(cst, np.r_[cst[1:], len(comm_order)])]
+    comms.sort(key=len, reverse=True)
+    log(f"   {algo}: {len(comms)} communities, largest {len(comms[0])}, {(time.time() - t0):.0f} s")
+
+    names_g = list(gen_feats(np.empty(0, np.int64), True).keys())
+    names_1 = list(gen_feats(np.empty(0, np.int64), False).keys())
+    big = [("leiden", [c]) for c in comms if len(c) > 2000]
+    small = [c for c in comms if len(c) <= 2000]
+    batches = big + batched("leiden", small, 256)
+    Mc = run_pool(batches, args.n_jobs, "leiden features", len(comms))
+    lf = np.full((N, len(names_g)), np.nan, np.float32)
+    for c, row in zip(comms, Mc):
+        lf[c] = row
+    for j, nm in enumerate(names_g):
+        F[f"leiden_{nm}"] = lf[:, j]
+    del lf, Mc
+
+    # 2-hop communities: undirected W, KEEP_TOP_N, personalized PageRank
+    t0 = time.time()
+    uu = np.r_[s, d]
+    vv = np.r_[d, s]
+    ww = np.r_[W, W]
+    code = uu * N + vv
+    uc, inv = np.unique(code, return_inverse=True)
+    wsum = np.bincount(inv, ww)
+    us_, ud_ = uc // N, uc % N
+    keep = topn(us_, wsum, KEEP_TOP_N)
+    us_, ud_ = us_[keep], ud_[keep]
+    o = np.argsort(us_, kind="stable")
+    G["top_ptr"] = np.r_[0, np.cumsum(np.bincount(us_, minlength=N))]
+    G["top_idx"] = ud_[o]
+    if ig is not None:
+        gp = ig.Graph(n=N, edges=np.column_stack([s, d]).tolist(), directed=True)
+        gp.es["w"] = aw.tolist()
+        G["ig_ppr"] = gp
+    else:
+        G["ig_ppr"] = None
+        G["Wu"] = (sp.csr_matrix((aw, (s, d)), shape=(N, N)) + sp.csr_matrix((aw, (d, s)), shape=(N, N))).tocsr()
+    log(f"   2-hop neighbourhoods prepared ({(time.time() - t0):.0f} s), PPR via "
+        f"{'igraph prpack' if ig is not None else 'scipy power iteration'}")
+    act = nodes[np.diff(G["top_ptr"])[nodes] > 0]
+    M2 = run_pool(batched("2hop", act, 64), args.n_jobs, "2-hop community features", len(act))
+    for j, nm in enumerate(names_g):
+        col = np.full(N, np.nan, np.float32)
+        col[act] = M2[:, j]
+        F[f"2_hop_{nm}"] = col
+    del M2
+
+    # 1-hop features as source / as target
+    for kind, prefix, pres in (("src", "as_source", np.bincount(a_s, minlength=N) > 0),
+                               ("tgt", "as_target", np.bincount(a_d, minlength=N) > 0)):
+        ids = np.flatnonzero(pres)
+        M1 = run_pool(batched(kind, ids, 1024), args.n_jobs, f"1-hop features {prefix}", len(ids))
+        for j, nm in enumerate(names_1):
+            col = np.full(N, np.nan, np.float32)
+            col[ids] = M1[:, j]
+            F[f"{prefix}_{nm}"] = col
+        del M1
+
+    # temporal flows on the multigraph
+    F.update(temporal_flows(src, dst, t, amt, N, args.n_jobs))
+    G.clear()
+
+    # assemble, drop constant columns (nunique(dropna) <= 1)
+    names, cols = [], []
+    for k in sorted(F):
+        v = np.asarray(F[k], dtype=np.float32)
+        vp = v[present]
+        fin = vp[~np.isnan(vp)]
+        if len(fin) == 0 or fin.min() == fin.max():
+            continue
+        names.append(k)
+        cols.append(v)
+    NF = np.stack(cols, 1)
+    NF[~present] = np.nan
+    log(f"   node features: {NF.shape[1]} columns (dropped {len(F) - len(names)} constant), "
+        f"{(time.time() - t_all) / 60:.1f} min")
+
+    # edge features per (source, target): total_amount, related_for, shares per source currency / format
+    fm = T["fmt"][rows]
+    tot = A
+    related_for = (pd.DataFrame(dict(p=pinv, t=t)).groupby("p")["t"].agg(["min", "max"]))
+    rel = (related_for["max"] - related_for["min"]).to_numpy(dtype=np.float64)
+    Kc, Kf = T["K_cur"], T["K_fmt"]
+    sh_c = np.bincount(pinv * Kc + cs, amt, len(up) * Kc).reshape(len(up), Kc)
+    sh_f = np.bincount(pinv * Kf + fm, amt, len(up) * Kf).reshape(len(up), Kf)
+    with np.errstate(all="ignore"):
+        EF = np.column_stack([tot, rel, sh_c / tot[:, None], sh_f / tot[:, None]]).astype(np.float32)
+    ef_names = (["total_amount", "related_for"] + [f"edge_cur_share_{k}" for k in range(Kc)]
+                + [f"edge_format_share_{k}" for k in range(Kf)])
+    with np.errstate(all="ignore"), __import__("warnings").catch_warnings():
+        __import__("warnings").simplefilter("ignore")
+        keep_e = [j for j in range(EF.shape[1]) if np.nanmin(EF[:, j]) != np.nanmax(EF[:, j])]
+    EF, ef_names = EF[:, keep_e], [ef_names[j] for j in keep_e]
+    return dict(NF=NF, names=names, edge_keys=up, EF=EF, ef_names=ef_names, present=present)
+
+
+def add_anomaly(snap, seed, n_jobs):
+    t0 = time.time()
+    present = snap["present"]
+    X = np.nan_to_num(snap["NF"][present], nan=0.0, posinf=0.0, neginf=0.0)
+    iso = IsolationForest(n_estimators=IF_TREES, random_state=seed, n_jobs=n_jobs).fit(X)
+    sc = np.full(len(present), np.nan, np.float32)
+    sc[present] = iso.decision_function(X)
+    snap["NF"] = np.hstack([snap["NF"], sc[:, None]])
+    snap["names"] = snap["names"] + ["anomaly_score"]
+    log(f"   IsolationForest({IF_TREES}) on {X.shape}: {(time.time() - t0) / 60:.1f} min")
+    return snap
+
+
+def _snap_path(name, args):
+    tag = f"{args.dataset}_{FEATURE_VERSION}_{args.split_tag}_{name}_fs{args.feature_seed}_h{args.hops}"
+    return os.path.join(args.cache_dir, tag + ".npz")
+
+
+def load_snapshot(name, args):
+    for suffix, state in (("", "final"), ("_raw", "raw")):
+        path = _snap_path(name + suffix, args)
+        if os.path.exists(path):
+            log(f"loading cached snapshot features {path}")
+            z = np.load(path, allow_pickle=True)
+            return {k: ([str(x) for x in z[k]] if k in ("names", "ef_names") else z[k]) for k in z.files}, state
+    return None, None
+
+
+def save_snapshot(snap, name, args):
+    os.makedirs(args.cache_dir, exist_ok=True)
+    path = _snap_path(name, args)
+    tmp = path[:-4] + ".tmp.npz"
+    np.savez(tmp, NF=snap["NF"], names=np.array(snap["names"], dtype=object), edge_keys=snap["edge_keys"],
+             EF=snap["EF"], ef_names=np.array(snap["ef_names"], dtype=object), present=snap["present"])
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# Transaction table (save_trx_features + add_node_features_to_edges + combine_features)
+# ---------------------------------------------------------------------------
+def transaction_frame(T, rows, snap, nf_cols, ef_cols):
+    N = T["N"]
+    src, dst = T["src"][rows], T["dst"][rows]
+    ni = [snap["names"].index(c) for c in nf_cols]
+    ei = [snap["ef_names"].index(c) for c in ef_cols]
+    NF = snap["NF"][:, ni] if ni != list(range(snap["NF"].shape[1])) else snap["NF"]
+    pos = np.searchsorted(snap["edge_keys"], src * N + dst)
+    ok = (pos < len(snap["edge_keys"])) & (snap["edge_keys"][np.minimum(pos, len(snap["edge_keys"]) - 1)] == src * N + dst)
+    EF = np.full((len(rows), len(ei)), np.nan, np.float32)
+    EF[ok] = snap["EF"][pos[ok]][:, ei]
+    names = ["amount", "inter_currency"] + list(ef_cols) + list(nf_cols) + [f"{c}_source" for c in nf_cols]
+    has_an = "anomaly_score" in nf_cols
+    if has_an:
+        names += ["anomaly_scores_diff", "anomaly_scores_min", "anomaly_scores_max", "anomaly_scores_mean"]
+    M = np.empty((len(rows), len(names)), np.float32)
+    M[:, 0] = T["amt"][rows]
+    M[:, 1] = T["cs"][rows] != T["cr"][rows]
+    c0 = 2
+    M[:, c0:c0 + len(ei)] = EF
+    c0 += len(ei)
+    F_ = len(ni)
+    for lo in range(0, len(rows), 500_000):              # chunked gather keeps the peak memory low
+        hi = lo + 500_000
+        M[lo:hi, c0:c0 + F_] = NF[dst[lo:hi]]
+        M[lo:hi, c0 + F_:c0 + 2 * F_] = NF[src[lo:hi]]
+    if has_an:
+        j = nf_cols.index("anomaly_score")
+        at, as_ = M[:, c0 + j], M[:, c0 + F_ + j]
+        e = c0 + 2 * F_
+        M[:, e], M[:, e + 1], M[:, e + 2], M[:, e + 3] = at - as_, np.fmin(at, as_), np.fmax(at, as_), (at + as_) / 2
+    df = pd.DataFrame(M, columns=names, copy=False)
+    df["source_currency"] = pd.Categorical(T["cs"][rows], categories=np.arange(T["K_cur"]))
+    df["target_currency"] = pd.Categorical(T["cr"][rows], categories=np.arange(T["K_cur"]))
+    df["format"] = pd.Categorical(T["fmt"][rows], categories=np.arange(T["K_fmt"]))
+    return df
+
+
+# ---------------------------------------------------------------------------
+# training.ipynb
+# ---------------------------------------------------------------------------
+def xgb_params(dataset, seed, args):
+    p = dict(seed=seed, max_depth=6, scale_pos_weight=3, eta=0.3, subsample=1, colsample_bytree=0.5,
+             num_parallel_tree=10, objective="binary:logistic", eval_metric="aucpr",
+             disable_default_eval_metric=True, nthread=args.n_jobs, device=args.xgb_device)
+    high_illicit = "HI" in dataset.split("_")[-1].upper()
+    size = dataset.split("_")[0].capitalize()
+    if not high_illicit:
+        if size == "Small":
+            p["eta"] = 0.1
+        elif size == "Medium":
+            p["eta"] = 0.2
+            p["scale_pos_weight"] = 4
+        else:
+            log("WARNING: Large-LI uses training_large.ipynb in the official code; using the Small-LI settings")
+            p["eta"] = 0.1
+        p["max_depth"] = 5
+    if xgb is not None and int(xgb.__version__.split(".")[0]) < 2:
+        p.pop("device")
+        p["tree_method"] = "gpu_hist" if args.xgb_device.startswith("cuda") else "hist"
+    else:
+        p["tree_method"] = "hist"
+    return p
+
+
+def fit_predict(dtr, dva, dte, seed, args):
+    if xgb is None:
+        if not args.allow_fallback:
+            raise SystemExit("xgboost is not installed: pip install xgboost   (the official model is XGBoost)")
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        Xtr, ytr = dtr
+        clf = HistGradientBoostingClassifier(max_iter=100, learning_rate=0.3, max_depth=6, random_state=seed,
+                                             categorical_features="from_dtype")
+        clf.fit(Xtr, ytr)
+        return clf.predict_proba(dva[0])[:, 1], clf.predict_proba(dte[0])[:, 1], clf.n_iter_, "sklearn-hgb(fallback)", {}
+    p = xgb_params(args.dataset, seed, args)
+    model = xgb.train(p, dtr, num_boost_round=100, evals=[(dva, "validation")],
+                      verbose_eval=args.verbose_eval, early_stopping_rounds=10)
+    best = int(model.best_iteration)
+    # official: model.predict(test_dm, iteration_range=(0, model.best_iteration))
+    vp = model.predict(dva, iteration_range=(0, best))
+    tp = model.predict(dte, iteration_range=(0, best))
+    return vp, tp, best, f"xgboost-{xgb.__version__}", p
+
+
+# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--csv", required=True, help="Multi-GNN formatted csv (same file as train.py)")
+    ap.add_argument("--raw_csv", default="", help="optional raw IBM csv (e.g. HI-Small_Trans.csv) for banks / USD")
+    ap.add_argument("--dataset", required=True)
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    ap.add_argument("--scope", choices=["snapshot", "full"], default="snapshot",
+                    help="snapshot = official protocol; full = features from all transactions")
+    ap.add_argument("--split", choices=["day", "pct"], default="day")
+    ap.add_argument("--pct", type=float, nargs=3, default=[0.64, 0.19, 0.17])
+    ap.add_argument("--out_dir", default="runs_exstraqt")
+    ap.add_argument("--cache_dir", default="cache_exstraqt")
+    ap.add_argument("--n_jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    ap.add_argument("--hops", type=int, default=NUM_HOPS)
+    ap.add_argument("--feature_seed", type=int, default=42, help="Leiden / IsolationForest seed (official: 42)")
+    ap.add_argument("--diam_max_nodes", type=int, default=50000, help="skip diameter for larger communities")
+    ap.add_argument("--xgb_device", default="cpu", help="cpu or cuda (official: cuda if available)")
+    ap.add_argument("--verbose_eval", type=int, default=10)
+    ap.add_argument("--tqdm_interval", type=float, default=30)
+    ap.add_argument("--features_only", action="store_true")
+    ap.add_argument("--allow_fallback", action="store_true", help="sklearn instead of xgboost (testing only)")
+    ap.add_argument("--export_split", action="store_true", help="write the split as csv and exit")
+    args = ap.parse_args()
+
+    T = load(args)
+    if args.split == "day":
+        tr, va, te = temporal_split(T["t"])
+        args.split_tag = f"day_{args.scope}"
+        exp = "exstraqt" if args.scope == "snapshot" else "exstraqt_full"
+    else:
+        assert abs(sum(args.pct) - 1) < 1e-9
+        tr, va, te = pct_split(T["t"], args.pct)
+        pt = "_".join(str(int(round(p * 100))) for p in args.pct)
+        args.split_tag = f"pct{pt}_{args.scope}"
+        exp = f"exstraqt_pct{pt}" + ("" if args.scope == "snapshot" else "_full")
+    log(f"{args.dataset}: {len(T['y'])} transactions, split={args.split} train/val/test = "
+        f"{len(tr)}/{len(va)}/{len(te)}, laundering = {T['y'][tr].sum()}/{T['y'][va].sum()}/{T['y'][te].sum()}")
+    if args.export_split:
+        lab = np.empty(len(T["y"]), dtype=object)
+        lab[tr], lab[va], lab[te] = "train", "val", "test"
+        os.makedirs(args.out_dir, exist_ok=True)
+        path = os.path.join(args.out_dir, f"split_{args.dataset}_{args.split}.csv")
+        pd.DataFrame(dict(row=np.arange(len(lab)), split=lab)).to_csv(path, index=False)
+        log(f"wrote {path}")
+        return
+
+    todo = [s_ for s_ in args.seeds
+            if not os.path.exists(os.path.join(args.out_dir, "results", f"{args.dataset}__{exp}__s{s_}.json"))]
+    if not todo and not args.features_only:
+        log("all seeds done")
+        return
+    log(f"exp={exp}; classifier: {'XGBoost ' + xgb.__version__ if xgb else 'MISSING xgboost'}; communities: "
+        f"{'Leiden' if (ig and la) else 'Louvain fallback (pip install python-igraph leidenalg)'}; n_jobs={args.n_jobs}")
+
+    # ---- features (built once, cached) ----
+    t0 = time.time()
+    if args.scope == "snapshot":
+        plan = [("train", tr, tr), ("trainval", np.r_[tr, va], va), ("all", np.arange(len(T["y"])), te)]
+    else:
+        plan = [("all", np.arange(len(T["y"])), None)]
+    snaps = {}
+    for name, rows, _ in plan:                       # graph features (process pools)
+        snap, state = load_snapshot(name, args)
+        if snap is None:
+            log(f"snapshot '{name}': features from {len(rows)} transactions")
+            snap = snapshot_features(T, rows, args)
+            save_snapshot(snap, name + "_raw", args)
+            state = "raw"
+        snaps[name] = (snap, state)
+    for name in list(snaps):                         # IsolationForest after all pools (no fork after threads)
+        snap, state = snaps[name]
+        if state == "raw":
+            snap = add_anomaly(snap, args.feature_seed, args.n_jobs)
+            save_snapshot(snap, name, args)
+        snaps[name] = snap
+    feat_minutes = (time.time() - t0) / 60
+    if args.scope == "snapshot":
+        s_tr, s_va, s_te = snaps["train"], snaps["trainval"], snaps["all"]
+    else:
+        s_tr = s_va = s_te = snaps["all"]
+    # columns_to_keep = intersection over the three tables
+    nf_cols = [c for c in s_tr["names"] if c in set(s_va["names"]) and c in set(s_te["names"])]
+    ef_cols = [c for c in s_tr["ef_names"] if c in set(s_va["ef_names"]) and c in set(s_te["ef_names"])]
+    log(f"features ready in {feat_minutes:.1f} min: {len(nf_cols)} node features, {len(ef_cols)} edge features")
+    if args.features_only:
+        return
+
+    ytr, yva, yte = T["y"][tr], T["y"][va], T["y"][te]
+    t1 = time.time()
+    Xtr = transaction_frame(T, tr, s_tr, nf_cols, ef_cols)
+    Xva = transaction_frame(T, va, s_va, nf_cols, ef_cols)
+    Xte = transaction_frame(T, te, s_te, nf_cols, ef_cols)
+    log(f"transaction tables {Xtr.shape} / {Xva.shape} / {Xte.shape} in {(time.time() - t1) / 60:.1f} min")
+    if xgb is not None:
+        dtr = xgb.DMatrix(Xtr, label=ytr, enable_categorical=True, nthread=args.n_jobs)
+        dva = xgb.DMatrix(Xva, label=yva, enable_categorical=True, nthread=args.n_jobs)
+        dte = xgb.DMatrix(Xte, label=yte, enable_categorical=True, nthread=args.n_jobs)
+        n_features = Xtr.shape[1]
+        del Xtr, Xva, Xte
+    else:
+        dtr, dva, dte = (Xtr, ytr), (Xva, yva), (Xte, yte)
+        n_features = Xtr.shape[1]
+
+    for sub in ("results", "preds"):
+        os.makedirs(os.path.join(args.out_dir, sub), exist_ok=True)
+    for seed in todo:
+        run = f"{args.dataset}__{exp}__s{seed}"
+        t2 = time.time()
+        vp, tp, best, model, params = fit_predict(dtr, dva, dte, seed, args)
+        thr = best_threshold(vp, yva)
+        res = dict(run=run, dataset=args.dataset, exp=exp, seed=seed, past_only=False,
+                   cfg=dict(model=model, scope=args.scope, split=args.split,
+                            pct=args.pct if args.split == "pct" else None, hops=args.hops, top_n=TOP_N,
+                            keep_top_n=KEEP_TOP_N, feature_seed=args.feature_seed, xgb=params,
+                            communities="leiden" if (ig and la) else "louvain-fallback",
+                            ppr="igraph-prpack" if ig else "scipy"),
+                   best_epoch=best, cond_params=0, n_features=n_features, feature_minutes=feat_minutes,
+                   hours=(time.time() - t2) / 3600, missing_test_seeds=0,
+                   val=metrics(vp, yva), test=metrics(tp, yte), test_tuned=metrics(tp, yte, thr=thr))
+        with open(os.path.join(args.out_dir, "results", f"{run}.json"), "w") as f:
+            json.dump(res, f, indent=1)
+        np.savez_compressed(os.path.join(args.out_dir, "preds", f"{run}.npz"),
+                            val_gid=va, val_prob=vp.astype(np.float32), val_y=yva,
+                            test_gid=te, test_prob=tp.astype(np.float32), test_y=yte)
+        t_ = res["test"]
+        log(f"{run}: TEST f1={t_['f1']:.4f} P={t_['precision']:.4f} R={t_['recall']:.4f} "
+            f"PR-AUC={t_['pr_auc']:.4f} | tuned thr={thr:.3f} f1={res['test_tuned']['f1']:.4f} "
+            f"| best_iteration={best} ({(time.time() - t2) / 60:.1f} min)")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
 python analyze.py summary
 python analyze.py compare --main pbcc_causal --others pna pbcc_inbatch fc_inbatch fc_old
 
