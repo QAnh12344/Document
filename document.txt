@@ -1,5 +1,655 @@
 #!/usr/bin/env python3
 """
+exp_G_application.py — Mục 8 / Bảng 5 / Hình 5: danh mục tín dụng 5 ngành có lây lan, hiệu chỉnh từ Lending Club.
+
+MÔ HÌNH (một kỳ của mô hình = kỳ hạn 36 tháng của khoản vay):
+  A = sqrt(rho_g) Z_g + sqrt(rho_s) Z_s + sqrt(1 - rho_g - rho_s) xi
+  Kỳ 1 (tầng ngoài, X = (Z_g1, Z_11..Z_51), 6 chiều):
+      DR1_s = Phi( (Phi^-1(PD_s) - sqrt(rho_g) Z_g1 - sqrt(rho_s) Z_s1) / sqrt(rho_i) )
+  Lây lan: Phi^-1(PD2_s) = Phi^-1(PD_s) + kappa sum_t C_st DR1_t,  C_st = 1/(S-1) với s != t
+  Kỳ 2 (tầng trong): Z_.2 = phi Z_.1 + sqrt(1 - phi^2) W_.,  W ~ N(0, I_6)
+      DR2_s = Phi( (Phi^-1(PD2_s) - sqrt(rho_g) Z_g2 - sqrt(rho_s) Z_s2) / sqrt(rho_i) )
+  Mẫu trong: Y = sum_s w_s LGD_s [DR1_s + (1 - DR1_s) DR2_s]  in [0, 1]
+  Chân lý:   L(x) = E[Y | x] đóng, vì E[Phi(alpha + beta.W)] = Phi(alpha / sqrt(1 + |beta|^2)).
+
+HIỆU CHỈNH (--data accepted_2007_to_2018Q4.csv; định nghĩa trường phải đối chiếu LCDataDictionary.xlsx):
+  khoản vay 36 tháng phát hành 2008Q1–2015Q4 (đã đáo hạn trước cuối dữ liệu 2018Q4, tránh kiểm duyệt phải);
+  vỡ nợ: loan_status chứa "Charged Off" hoặc "Default"; ngành: nhóm theo purpose (SECTORS dưới đây);
+  PD_s: tỷ lệ vỡ nợ trọn kỳ hạn, trung bình theo số khoản trên các nhóm phát hành theo quý;
+  LGD_s: 1 - (recoveries - collection_recovery_fee) / (funded_amnt - total_rec_prncp), cắt về [0, 1],
+         trung bình có trọng số dư nợ trên các khoản vỡ nợ;  w_s: tỷ trọng funded_amnt;
+  rho: phương pháp mômen (Gordy 2000) trên chuỗi tỷ lệ vỡ nợ theo quý; phương sai trừ nhiễu nhị thức;
+       rho_g từ hiệp phương sai giữa ngành, rho_s = trung vị(rho tổng ngành) - rho_g; kiểm tra chéo bằng MLE Vasicek;
+  phi: tương quan của nhân tố ước lượng ở độ trễ 12 quý (hai kỳ 36 tháng liên tiếp, không chồng lấn);
+  kappa: không nhận dạng được -> quét {0, 1, 3}.  Khoảng tin cậy: bootstrap theo quý (B lần).
+  Không có --data: dùng THAM SỐ MẶC ĐỊNH (in rõ; KHÔNG được ghi là hiệu chỉnh trong bài).
+
+THÍ NGHIỆM: ngưỡng c = VaR_99% của L(X) trên tập kịch bản ngoài (Sobol, 2^n điểm, trọng số bằng nhau; chân lý là
+eta trên chính tập này). Q-1L / Q-ML: bộ giả lập chính xác (luật đóng). C-adaptive: Thuật toán 1 Giles–Haji-Ali với
+mẫu trong lấy trực tiếp (mô phỏng), tầng sâu hơn ngoại suy bằng alpha = 1, beta, gamma khớp.
+
+Dùng:  python exp_G_application.py --data accepted_2007_to_2018Q4.csv [--quick] [--gpu]
+"""
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+from scipy import optimize, stats
+from scipy.special import ndtr, ndtri
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import exp_common as ec  # noqa: E402
+import exp_D_giles as egd  # noqa: E402
+
+egd.CHUNK = 1 << 20
+import qnested_week1 as w1  # noqa: E402
+
+S = 5
+SECTORS = {
+    0: ["debt_consolidation"],
+    1: ["credit_card"],
+    2: ["home_improvement", "house", "moving", "renewable_energy"],
+    3: ["small_business", "major_purchase", "car"],
+    4: ["other", "medical", "vacation", "wedding", "educational"],
+}
+SECTOR_NAMES = ["Hợp nhất nợ", "Thẻ tín dụng", "Nhà ở", "Kinh doanh/tài sản", "Khác"]
+DEFAULT = dict(PD=np.array([0.15, 0.13, 0.12, 0.15, 0.17]), LGD=np.array([0.90, 0.90, 0.90, 0.90, 0.90]),
+               w=np.array([0.58, 0.22, 0.08, 0.06, 0.06]), rho_g=0.05, rho_s=0.03, phi=0.5)
+
+
+# --------------------------------------------------------------------------- model
+class Sector:
+    def __init__(self, PD, LGD, w, rho_g, rho_s, phi, kappa):
+        self.a = ndtri(PD)
+        self.LGD, self.w = LGD, w
+        self.rg, self.rs, self.phi, self.kappa = rho_g, rho_s, phi, kappa
+        self.ri = 1 - rho_g - rho_s
+        self.C = (np.ones((S, S)) - np.eye(S)) / (S - 1)
+        self.bg = -np.sqrt(rho_g) * np.sqrt(1 - phi ** 2) / np.sqrt(self.ri)
+        self.bs = -np.sqrt(rho_s) * np.sqrt(1 - phi ** 2) / np.sqrt(self.ri)
+
+    def period1(self, X):
+        """X: (n, 6) = (Z_g1, Z_11..Z_51). Returns DR1 (n,S) and alpha (n,S) of period 2."""
+        zg, zs = X[:, :1], X[:, 1:]
+        DR1 = ndtr((self.a - np.sqrt(self.rg) * zg - np.sqrt(self.rs) * zs) / np.sqrt(self.ri))
+        a2 = self.a + self.kappa * DR1 @ self.C.T
+        alpha = (a2 - np.sqrt(self.rg) * self.phi * zg - np.sqrt(self.rs) * self.phi * zs) / np.sqrt(self.ri)
+        return DR1, alpha
+
+    def L(self, X):
+        DR1, alpha = self.period1(X)
+        EDR2 = ndtr(alpha / np.sqrt(1 + self.bg ** 2 + self.bs ** 2))
+        return (self.w * self.LGD * (DR1 + (1 - DR1) * EDR2)).sum(1)
+
+
+class InnerSampler:
+    """Adapter for exp_D_giles.algorithm1 / level_sample: 'outer values' are scenario indices."""
+
+    def __init__(self, model, X, c):
+        self.DR1, self.alpha = model.period1(X)
+        self.m, self.c = model, c
+
+    def inner(self, idx, n, rng):
+        idx = np.asarray(idx, dtype=np.int64)
+        Wg = rng.standard_normal((len(idx), n, 1))
+        Ws = rng.standard_normal((len(idx), n, S))
+        DR2 = ndtr(self.alpha[idx][:, None, :] + self.m.bg * Wg + self.m.bs * Ws)
+        D1 = self.DR1[idx][:, None, :]
+        Y = (self.m.w * self.m.LGD * (D1 + (1 - D1) * DR2)).sum(2)
+        return Y - self.c
+
+
+# --------------------------------------------------------------------------- calibration
+def vasicek_var(pa, pb, rho):
+    """Cov of two Vasicek default rates with asset correlation rho: Phi2(a,b;rho) - pa pb."""
+    a, b = ndtri(pa), ndtri(pb)
+    return stats.multivariate_normal(mean=[0, 0], cov=[[1, rho], [rho, 1]]).cdf([a, b]) - pa * pb
+
+
+def solve_rho(pa, pb, target):
+    f = lambda r: vasicek_var(pa, pb, r) - target
+    lo, hi = 1e-6, 0.95
+    if f(lo) > 0:
+        return lo
+    if f(hi) < 0:
+        return hi
+    return optimize.brentq(f, lo, hi, xtol=1e-6)
+
+
+def load_lc(path):
+    import pandas as pd
+    cols = ["loan_status", "purpose", "issue_d", "term", "funded_amnt", "total_rec_prncp",
+            "recoveries", "collection_recovery_fee"]
+    df = pd.read_csv(path, usecols=cols, low_memory=False)
+    n0 = len(df)
+    df = df.dropna(subset=["loan_status", "purpose", "issue_d", "term", "funded_amnt"])
+    df = df[df["term"].astype(str).str.strip().str.startswith("36")]
+    df["date"] = pd.to_datetime(df["issue_d"], format="%b-%Y", errors="coerce")
+    df = df[(df["date"] >= "2008-01-01") & (df["date"] <= "2015-12-31")]
+    df["q"] = df["date"].dt.year * 4 + (df["date"].dt.month - 1) // 3
+    st = df["loan_status"].astype(str)
+    finished = st.str.contains("Fully Paid|Charged Off|Default")
+    print(f"[data] {n0} dòng; giữ {len(df)} khoản 36 tháng 2008–2015; {100*(1-finished.mean()):.2f}% chưa kết thúc (bỏ)")
+    df = df[finished]
+    df["dflt"] = st[finished].str.contains("Charged Off|Default").astype(int)
+    m = {p: s for s, ps in SECTORS.items() for p in ps}
+    df["sector"] = df["purpose"].map(m)
+    unk = df["sector"].isna().mean()
+    print(f"[data] purpose không thuộc danh sách: {100*unk:.2f}% (đưa vào 'Khác')")
+    df["sector"] = df["sector"].fillna(4).astype(int)
+    ead = (df["funded_amnt"] - df["total_rec_prncp"]).clip(lower=1e-9)
+    df["lgd"] = (1 - (df["recoveries"].fillna(0) - df["collection_recovery_fee"].fillna(0)) / ead).clip(0, 1)
+    df["ead"] = ead
+    return df
+
+
+def calibrate(df, quarters=None):
+    """Return calibration dict from the loan table (optionally a bootstrap list of quarters)."""
+    if quarters is not None:
+        # Bootstrap sample: each drawn quarter becomes a NEW quarter label (0, 1, 2, ...), so a quarter drawn twice
+        # counts twice instead of being merged by groupby. Order is irrelevant for the MoM estimates of rho.
+        import pandas as pd
+        byq = {q: g for q, g in df.groupby("q")}
+        df = pd.concat([byq[q].assign(q=i) for i, q in enumerate(quarters)], ignore_index=True)
+    g = df.groupby(["sector", "q"])["dflt"].agg(["sum", "count"]).reset_index()
+    qs = np.sort(df["q"].unique())
+    DR = np.full((S, len(qs)), np.nan)
+    N = np.zeros((S, len(qs)))
+    qi = {q: i for i, q in enumerate(qs)}
+    for _, row in g.iterrows():
+        DR[int(row["sector"]), qi[row["q"]]] = row["sum"] / row["count"]
+        N[int(row["sector"]), qi[row["q"]]] = row["count"]
+    PD = np.array([np.nansum(DR[s] * N[s]) / N[s].sum() for s in range(S)])
+    d = df[df["dflt"] == 1]
+    LGD = np.array([np.average(d[d["sector"] == s]["lgd"], weights=d[d["sector"] == s]["ead"]) for s in range(S)])
+    w = df.groupby("sector")["funded_amnt"].sum().reindex(range(S)).fillna(0).values
+    w = w / w.sum()
+    ok = (N >= 30).all(0)                                        # quarters with >= 30 loans in every sector
+    D, Nn = DR[:, ok], N[:, ok]
+    rho_tot = []
+    for s in range(S):
+        noise = np.mean(PD[s] * (1 - PD[s]) / Nn[s])
+        rho_tot.append(solve_rho(PD[s], PD[s], max(np.var(D[s], ddof=1) - noise, 1e-12)))
+    rho_pair = [solve_rho(PD[s], PD[t], max(np.cov(D[s], D[t])[0, 1], 1e-12))
+                for s in range(S) for t in range(s + 1, S)]
+    rho_g = float(np.median(rho_pair))
+    rho_s = float(max(np.median(rho_tot) - rho_g, 0.005))
+    # MLE cross-check (Vasicek distribution of default rates, uncorrected for binomial noise)
+    mle = [np.var(ndtri(np.clip(D[s], 1e-6, 1 - 1e-6)), ddof=1) for s in range(S)]
+    mle = [v / (1 + v) for v in mle]
+    # factor series from the pooled default rate; phi = corr at lag 12 quarters
+    pooled = (D * Nn).sum(0) / Nn.sum(0)
+    pp = float((PD * Nn.sum(1)).sum() / Nn.sum())
+    rt = rho_g + rho_s
+    Z = (ndtri(pp) - np.sqrt(1 - rt) * ndtri(np.clip(pooled, 1e-6, 1 - 1e-6))) / np.sqrt(rt)
+    lag = 12
+    phi = float(np.corrcoef(Z[:-lag], Z[lag:])[0, 1]) if len(Z) > lag + 3 else np.nan
+    phi_raw = phi
+    ac1 = float(np.corrcoef(Z[:-1], Z[1:])[0, 1]) if len(Z) > 4 else np.nan   # lag-1 autocorr of the factor
+    npair = max(len(Z) - lag, 0)
+    if np.isfinite(phi) and npair > 3:
+        zf, hw = np.arctanh(np.clip(phi, -0.999, 0.999)), 1.96 / np.sqrt(npair - 3)
+        phi_ci = (float(np.clip(np.tanh(zf - hw), 0, 0.95)), float(np.clip(np.tanh(zf + hw), 0, 0.95)))
+    else:
+        phi_ci = (np.nan, np.nan)
+    phi = float(np.clip(phi, 0.0, 0.95)) if np.isfinite(phi) else 0.5
+    return dict(PD=PD, LGD=LGD, w=w, rho_g=rho_g, rho_s=rho_s, phi=phi, phi_ci=phi_ci, phi_npair=npair, ac1=ac1, phi_raw=phi_raw,
+                rho_tot=np.array(rho_tot),
+                rho_mle=np.array(mle), n_quarters=int(ok.sum()), quarters=qs)
+
+
+class _Tee:
+    def __init__(self, *fs):
+        self.fs = fs
+
+    def write(self, x):
+        for f in self.fs:
+            f.write(x)
+            f.flush()
+
+    def flush(self):
+        for f in self.fs:
+            f.flush()
+
+
+def _tee(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    sys.stdout = _Tee(sys.__stdout__, open(path, "w", encoding="utf-8"))
+    print(f"(nhật ký cũng được ghi vào {path})")
+
+
+# --------------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", default=None, help="accepted_2007_to_2018Q4.csv (Lending Club)")
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--boot", type=int, default=200)
+    ap.add_argument("--kappa", type=float, default=1.0, help="kappa dùng cho thí nghiệm chi phí")
+    ap.add_argument("--alpha", type=float, default=0.99)
+    ap.add_argument("--r", type=int, default=5)
+    ap.add_argument("--r-out", type=int, default=5)
+    ap.add_argument("--log2-scen", type=int, default=None)
+    ap.add_argument("--La", type=int, default=None, help="tầng sâu nhất mô phỏng cho C-adaptive")
+    ap.add_argument("--M", type=int, default=None, help="số kịch bản ngoài mỗi tầng C-adaptive (tầng 4)")
+    ap.add_argument("--Mmin", type=int, default=32768, help="số kịch bản tối thiểu ở các tầng sâu")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+    _tee(os.path.join(ec.OUT, "log_G_quick.txt" if args.quick else "log_G.txt"))
+    q = args.quick
+    n_log = args.log2_scen or (13 if q else 17)
+    La = args.La if args.La is not None else (5 if q else 8)
+    Mo = args.M if args.M is not None else (2048 if q else 32768)
+    Lq = 7 if q else 10
+    ec.use_gpu(args.gpu)
+    t0 = time.time()
+
+    # ---- calibration
+    calibrated = args.data is not None
+    if calibrated:
+        df = load_lc(args.data)
+        cal = calibrate(df)
+        rng = np.random.default_rng(args.seed)
+        boots = []
+        for b in range(args.boot):
+            qs = rng.choice(cal["quarters"], len(cal["quarters"]), replace=True)
+            try:
+                cb = calibrate(df, qs)
+                boots.append([cb["rho_g"], cb["rho_s"], cb["phi"]])
+            except Exception:
+                pass
+        boots = np.array(boots)
+        ci = np.percentile(boots, [2.5, 97.5], axis=0)
+        ci[:, 2] = cal["phi_ci"]          # phi: Fisher-z interval (bootstrap over quarters breaks the lag structure)
+        print(f"[cal] phi: tương quan trễ 12 quý thô = {cal['phi_raw']:+.3f} trên {cal['phi_npair']} cặp; "
+              f"CI Fisher-z (cắt về [0, 0.95]) {cal['phi_ci']}")
+        print(f"[cal] tự tương quan bậc 1 của nhân tố theo quý = {cal['ac1']:.2f} "
+              "(nếu lớn, MoM trên ít quý đánh giá thấp rho: phương sai mẫu của chuỗi bền bỉ bị chệch xuống)")
+        print(f"[cal] bootstrap {len(boots)}/{args.boot} lần thành công")
+    else:
+        cal = dict(DEFAULT)
+        ci = None
+        print("[CẢNH BÁO] không có --data: dùng THAM SỐ MẶC ĐỊNH, không phải hiệu chỉnh.")
+    print("[cal] ngành        PD      LGD     w")
+    for s in range(S):
+        print(f"      {SECTOR_NAMES[s]:<18}{cal['PD'][s]:.4f}  {cal['LGD'][s]:.3f}  {cal['w'][s]:.3f}")
+    print(f"[cal] rho_g={cal['rho_g']:.4f} rho_s={cal['rho_s']:.4f} phi={cal['phi']:.3f}")
+    if calibrated:
+        print(f"[cal] rho tổng theo ngành (MoM): {np.round(cal['rho_tot'], 4)};  MLE kiểm tra: {np.round(cal['rho_mle'], 4)}")
+
+    # ---- outer scenarios (scrambled Sobol -> normal), equal weights
+    sob = stats.qmc.Sobol(d=6, scramble=True, seed=args.seed).random_base2(n_log)
+    X = ndtri(np.clip(sob, 1e-12, 1 - 1e-12))
+    wts = np.full(len(X), 1.0 / len(X))
+    var_k = {}
+    for kap in (0.0, 1.0, 3.0):
+        Lk = Sector(cal["PD"], cal["LGD"], cal["w"], cal["rho_g"], cal["rho_s"], cal["phi"], kap).L(X)
+        var_k[kap] = float(np.quantile(Lk, args.alpha))
+    print("[VaR] " + "  ".join(f"kappa={k:g}: {v:.5f}" for k, v in var_k.items()))
+    model = Sector(cal["PD"], cal["LGD"], cal["w"], cal["rho_g"], cal["rho_s"], cal["phi"], args.kappa)
+    a = model.L(X)
+    srt = np.sort(a)
+    i = int(np.ceil(args.alpha * len(a)))
+    c = 0.5 * (srt[i - 1] + srt[i])                              # between order statistics -> eta exact
+    eta = float(np.mean(a > c))
+    print(f"[exp] kappa={args.kappa}: c = VaR_{args.alpha} = {c:.5f}, eta trên tập kịch bản = {eta:.5f}, {len(a)} kịch bản")
+
+    class M_:  # minimal model object for qnested_week1
+        pass
+    mdl = M_()
+    mdl.c = c
+    grid = (np.arange(len(a)), wts, a)
+
+    # ---- quantum (exact emulator)
+    QL = w1.QuantumLevels(grid, mdl, 4, Lq, args.r, 0.0, log=lambda *z: None)
+    epss = ec.eps_grid(1e-2, 1e-4 if not q else 3e-4)
+    q1 = [w1.cost_qnaive(QL, e, args.r_out) for e in epss]
+    qm = [w1.cost_qmlmc(QL, e, args.r_out)[0] for e in epss]
+    # operating point at 1e-4 for exp_F
+    point = None
+    if not q:
+        cst, _, l = w1.cost_qnaive(QL, 1e-4, args.r_out)
+        sc = QL.sampler_cost(l, coarse=False)
+        point = {"m": int(QL.m[l]), "k": int(round(np.log2((cst / (args.r_out * sc) + 1) / 2)))}
+
+    # ---- classical adaptive (simulated)
+    smp = InnerSampler(model, X, c)
+    rng = np.random.default_rng(args.seed + 7)
+    rows = []
+    for ell in range(La + 1):
+        t = time.time()
+        nO = max(Mo * 2 ** max(0, 4 - ell), Mo) if ell < 4 else max(Mo >> (ell - 4), args.Mmin)
+        idx = rng.integers(0, len(a), nO)
+        dP, Pf, cost = egd.level_sample(smp, idx, ell, rng, 1.5)
+        rows.append(dict(ell=ell, mean=dP.mean(), var=dP.var(ddof=1), cost=cost.mean() + 1,
+                         se=dP.std(ddof=1) / np.sqrt(nO)))
+        print(f"   C-adaptive level {ell}: E[dP]={rows[-1]['mean']:+.2e}±{rows[-1]['se']:.1e} "
+              f"V={rows[-1]['var']:.2e} cost={rows[-1]['cost']:.3e} ({time.time()-t:.0f}s)")
+    eta_hat = sum(r_["mean"] for r_ in rows)
+    se_eta = np.sqrt(sum(r_["se"] ** 2 for r_ in rows))
+    ca, al, be, ga = egd.mlmc_cost_curve(rows, epss)
+    print(f"   eta_hat (C-adaptive, tổng tầng) = {eta_hat:.5f} ± {se_eta:.5f}  (đúng {eta:.5f}); "
+          f"alpha đo {al:.2f}, beta {be:.2f}, gamma {ga:.2f}")
+
+    cost = {"Q-1L": [x[0] for x in q1], "Q-ML": qm, "C-adaptive": ca.tolist()}
+    print(f"\n{'eps':>9}{'Q-1L':>12}{'Q-ML':>12}{'C-adaptive':>12}")
+    for j, e in enumerate(epss):
+        print(f"{e:9.2e}" + "".join(f"{cost[k][j]:12.3e}" for k in cost))
+    sl = {k: ec.slope(epss, v) for k, v in cost.items()}
+    e_ratio = epss[-1] if q else 1e-4
+    bestq = min(ec.at(epss, cost["Q-1L"], e_ratio), ec.at(epss, cost["Q-ML"], e_ratio))
+    ratio = ec.at(epss, cost["C-adaptive"], e_ratio) / bestq
+
+    g1 = (", ".join(f"PD={cal['PD'][s]:.3f}/LGD={cal['LGD'][s]:.2f}/w={cal['w'][s]:.2f}" for s in range(S))
+          + f"; rho_g={cal['rho_g']:.3f}, rho_s={cal['rho_s']:.3f}, phi={cal['phi']:.2f}")
+    g2 = (f"rho_g [{ci[0,0]:.3f}, {ci[1,0]:.3f}], rho_s [{ci[0,1]:.3f}, {ci[1,1]:.3f}], phi [{ci[0,2]:.2f}, {ci[1,2]:.2f}]"
+          if ci is not None else "— (không có dữ liệu)")
+    g4 = (f"{var_k[0.0]:.4f} (κ=0) → {var_k[1.0]:.4f} (κ=1, {100*(var_k[1.0]/var_k[0.0]-1):+.1f}%) → "
+          f"{var_k[3.0]:.4f} (κ=3, {100*(var_k[3.0]/var_k[0.0]-1):+.1f}%)")
+    items = [("G1", g1, "tham số hiệu chỉnh (Bảng 5)"),
+             ("G2", g2, "KTC 95%: rho bootstrap theo quý, phi Fisher-z"),
+             ("G3-slopes", " / ".join(f"{sl[k][0]:.2f}" for k in ("Q-1L", "Q-ML", "C-adaptive")),
+              "độ dốc chi phí Q-1L / Q-ML / C-adaptive"),
+             ("G3-ratio", f"{ratio:.1f}", f"chi phí C-adaptive / Q tốt nhất ở eps={e_ratio:g}"),
+             ("G4", g4, "VaR_99% của L(X) theo kappa")]
+    notes = [f"eta_hat C-adaptive = {eta_hat:.5f} ± {se_eta:.5f} vs đúng {eta:.5f} (z = {(eta_hat-eta)/se_eta:+.2f})",
+             f"C-adaptive: tầng 0..{La} mô phỏng, sâu hơn ngoại suy (alpha=1, beta={be:.2f}, gamma={ga:.2f})",
+             f"{len(a)} kịch bản Sobol; kappa={args.kappa}; thời gian {time.time()-t0:.0f}s"]
+    if not calibrated:
+        notes.insert(0, "THAM SỐ MẶC ĐỊNH — không phải hiệu chỉnh Lending Club. Chạy lại với --data.")
+    if q:
+        notes.insert(0, "CHẠY --quick: KHÔNG dùng số này cho bài.")
+    ec.fill_block("exp_G_application.py", items, notes)
+    out = {"calibrated": calibrated, "cal": {k: (v.tolist() if isinstance(v, np.ndarray) else v)
+                                             for k, v in cal.items()},
+           "ci": None if ci is None else ci.tolist(), "VaR_kappa": var_k, "c": c, "eta": eta,
+           "eps": epss.tolist(), "cost": cost, "slopes": sl, "levels": rows}
+    if point:
+        out["q1l_point"] = point
+    ec.save("exp_G.json", out)
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(6, 4.3))
+        for k, v in cost.items():
+            ax.loglog(epss, v, marker="o" if k.startswith("Q") else "s", ms=3, label=f"{k} ({sl[k][0]:.2f})")
+        ax.invert_xaxis(); ax.set_xlabel("RMSE mục tiêu ε"); ax.set_ylabel("số truy vấn oracle")
+        ax.legend(fontsize=8); ax.grid(alpha=.3, which="both"); fig.tight_layout()
+        fig.savefig(os.path.join(ec.OUT, "hinh5_application.png"), dpi=200)
+        print(f"[info] đã lưu {ec.OUT}/hinh5_application.png  ([[Hình 5]])")
+    except Exception as e:  # pragma: no cover
+        print(f"[info] không vẽ được hình: {e}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+#!/usr/bin/env python3
+"""
+exp_A_law.py — Mục 6 / Bảng 2: kiểm chứng luật của QAE dịch pha ngẫu nhiên.
+
+Phần A1 (công thức Bổ đề 1 vs lấy mẫu trực tiếp):
+  Với mỗi (a, m): rút phi ~ U[0, 1/M), mô phỏng TRỰC TIẾP QPE trên phép quay Grover 2 chiều với
+  unita e^{2 pi i phi} Q (không dùng công thức Fejér), lấy mẫu y, tính theta_hat = fold(y/M - phi),
+  cờ = [theta_hat > theta_c]. So tần suất cờ với P1 đóng (qnested_week1.flag_prob) bằng điểm z,
+  và so phân phối của theta_hat với luật đóng bằng thống kê KS.
+Phần A2 (mạch statevector từng cổng): gọi qnested_week2_circuit.py ở các cỡ 16/20/23(/27) qubit và đọc
+  ba phép kiểm tra (1) |P(F=1) mạch - công thức|, (2) TV thanh ghi pha, (3) z trung bình theo pha.
+
+Dùng:
+  python exp_A_law.py                  # A1 + A2 ở 16, 20, 23 qubit (CPU, vài phút)
+  python exp_A_law.py --with27 --gpu   # thêm 27 qubit (cần cupy, ~4 GB statevector)
+  python exp_A_law.py --skip-circuit   # chỉ A1
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import exp_common as ec  # noqa: E402
+import qnested_week1 as w1  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def grover_states(a, M):
+    """Q^j psi for j = 0..M-1 on the 2-dim invariant subspace (direct matrix powers, no Fejér formula)."""
+    th = np.arcsin(np.sqrt(a))
+    Q = np.array([[np.cos(2 * th), -np.sin(2 * th)], [np.sin(2 * th), np.cos(2 * th)]])
+    v = np.array([np.sqrt(1 - a), np.sqrt(a)])
+    S = np.empty((M, 2))
+    for j in range(M):
+        S[j] = v
+        v = Q @ v
+    return S
+
+
+def sample_shifted_qae(a, m, n, rng, chunk=4096):
+    """n samples of theta_hat from phase-shifted canonical QAE, by direct QPE simulation."""
+    M = 2 ** m
+    S = grover_states(a, M).astype(complex)                     # (M, 2)
+    j = np.arange(M)
+    out = np.empty(n)
+    for s in range(0, n, chunk):
+        k = min(chunk, n - s)
+        phi = rng.uniform(0, 1.0 / M, k)
+        ph = np.exp(2j * np.pi * phi[:, None] * j[None, :])        # controlled-(e^{2 pi i phi} Q)^j phases
+        amp = np.fft.fft(ph[:, :, None] * S[None, :, :], axis=1) / M   # sum_j e^{-2 pi i j y/M} ...
+        P = (np.abs(amp) ** 2).sum(2)
+        P /= P.sum(1, keepdims=True)
+        cdf = np.cumsum(P, 1)
+        y = (cdf < rng.uniform(size=(k, 1))).sum(1)
+        y = np.minimum(y, M - 1)
+        t = np.mod(y / M - phi, 1.0)
+        out[s:s + k] = np.minimum(t, 1 - t)
+    return out
+
+
+def closed_cdf(a, m, t):
+    """P(theta_hat <= t) from the closed form: 1 - P1 with threshold sin^2(pi t)."""
+    t = np.asarray(t, float)
+    out = np.empty_like(t)
+    for i, tt in enumerate(t):
+        if tt <= 0:
+            out[i] = 0.0
+        elif tt >= 0.5:
+            out[i] = 1.0
+        else:
+            out[i] = 1 - w1.flag_prob(np.array([a]), m, float(np.sin(np.pi * tt) ** 2))[0]
+    return out
+
+
+def part_A1(n, seed):
+    rng = np.random.default_rng(seed)
+    c = 0.07
+    tc = np.arcsin(np.sqrt(c)) / np.pi
+    zmax, dmax, ksmax, tot = 0.0, 0.0, 0.0, 0
+    print("[A1] công thức đóng vs lấy mẫu QPE dịch pha trực tiếp")
+    for m in (3, 5, 7):
+        M = 2 ** m
+        for a in [c * 0.5, c * 0.9, c, c * 1.1, c * 2, 0.3, 0.6, 0.9]:
+            # also put some amplitudes within a lattice cell of the threshold
+            th_hat = sample_shifted_qae(a, m, n, rng)
+            f = (th_hat > tc).mean()
+            p1 = float(w1.flag_prob(np.array([a]), m, c)[0])
+            se = np.sqrt(max(p1 * (1 - p1), 1e-12) / n)
+            z = abs(f - p1) / se
+            grid_t = np.linspace(0, 0.5, 41)[1:-1]
+            emp = (th_hat[None, :] <= grid_t[:, None]).mean(1)
+            ks = np.abs(emp - closed_cdf(a, m, grid_t)).max() * np.sqrt(n)
+            zmax, dmax, ksmax = max(zmax, z), max(dmax, abs(f - p1)), max(ksmax, ks)
+            tot += n
+            print(f"   m={m} M={M:4d} a={a:.4f}: cờ {f:.5f} vs P1 {p1:.5f}  z={z:5.2f}   sqrt(n)*KS={ks:.2f}")
+    return zmax, dmax, ksmax, tot
+
+
+def run_circuit(nx, m, r, gpu, n_phi, taper=False):
+    cmd = [sys.executable, os.path.join(HERE, "qnested_week2_circuit.py"), "--nx", str(nx), "--m", str(m),
+           "--r", str(r), "--n-phi", str(n_phi)] + (["--gpu"] if gpu else []) + (["--taper"] if taper else [])
+    t = time.time()
+    out = subprocess.run(cmd, capture_output=True, text=True, cwd=HERE).stdout
+    g = lambda pat: (re.search(pat, out) or [None, None])[1]
+    diff = g(r"max \|diff\| = ([0-9.eE+-]+)")
+    tv = g(r"max TV = ([0-9.eE+-]+)")
+    z = g(r"z = ([0-9.]+) \(< 3\)")
+    nq = nx + r * (m + 1) + 1
+    ok = "KL: ĐẠT" in out
+    print(f"[A2{'T' if taper else ''}] {nq} qubit (n_x={nx}, m={m}, r={r}): |diff|={diff} TV={tv} z={z} -> {'PASS' if ok else 'FAIL'} "
+          f"({time.time()-t:.0f}s)")
+    if diff is None:
+        print(out[-2000:])
+    return nq, diff, tv, z, ok
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--n", type=int, default=200_000, help="số mẫu cho mỗi cặp (a, m) ở A1")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--skip-circuit", action="store_true")
+    ap.add_argument("--with27", action="store_true")
+    ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--n-phi", type=int, default=24)
+    ap.add_argument("--taper-only", action="store_true", help="chỉ chạy kiểm chứng mạch cho biến thể cửa sổ sin")
+    args = ap.parse_args()
+    t0 = time.time()
+    # A2T: gate-level check of the sine-window variant (Corollary 2)
+    if args.taper_only:
+        resT = {}
+        for nx, m, r in [(4, 6, 1), (5, 8, 1), (6, 10, 1), (4, 5, 3)]:
+            nq = nx + r * (m + 1) + 1
+            # small circuits are cheap: 400 phase draws make the check-3 standard error reliable (as in the paper)
+            resT[(nq, r)] = run_circuit(nx, m, r, args.gpu, 400 if nq <= 15 else args.n_phi, taper=True)
+        items = []
+        for (nq, r), (_, diff, tv, z, ok) in resT.items():
+            items += [(f"A2T-{nq}", diff or "—", f"cửa sổ sin, r={r}: max |P(F=1) mạch - công thức|, {nq} qubit"),
+                      (f"A2T-{nq}tv", tv or "—", f"cửa sổ sin: max TV, {nq} qubit"),
+                      (f"A2T-{nq}z", z or "—", f"cửa sổ sin: z phép 3, {nq} qubit")]
+        worst = max((float(v[1]) for v in resT.values() if v[1] is not None), default=np.nan)
+        items.append(("A2T", f"{worst:.1e}", "sai lệch lớn nhất mạch cửa sổ vs công thức"))
+        ec.fill_block("exp_A_law.py --taper-only", items, [f"thời gian {time.time()-t0:.0f}s"])
+        return
+    zmax, dmax, ksmax, tot = part_A1(args.n, args.seed)
+    items = [("A1", f"max z = {zmax:.2f}", "lệch tần suất cờ vs công thức (điểm z lớn nhất trên 24 cấu hình)"),
+             ("A1-n", f"{tot:.1e}", "tổng số mẫu QPE trực tiếp")]
+    notes = [f"A1: max |tần suất - P1| = {dmax:.1e}; max sqrt(n)*KS của theta_hat = {ksmax:.2f} "
+             f"(KS 1% ~ 1.63; 24 cấu hình nên vài giá trị ~1.5 là bình thường)"]
+    res = {}
+    if not args.skip_circuit:
+        sizes = [(3, 3, 3), (4, 4, 3), (4, 5, 3)] + ([(5, 6, 3)] if args.with27 else [])
+        for nx, m, r in sizes:
+            res[nx + r * (m + 1) + 1] = run_circuit(nx, m, r, args.gpu, args.n_phi)
+        for nq, (_, diff, tv, z, ok) in res.items():
+            items += [(f"A2-{nq}", diff or "—", f"max |P(F=1) mạch - công thức|, {nq} qubit"),
+                      (f"A2-{nq}tv", tv or "—", f"max TV thanh ghi pha, {nq} qubit"),
+                      (f"A2-{nq}z", z or "—", f"z phép 3, {nq} qubit")]
+        passed = [nq for nq, v in res.items() if v[4]]
+        worst = max((float(v[1]) for v in res.values() if v[1] is not None), default=np.nan)
+        items += [("A2", f"{worst:.1e}", "sai lệch lớn nhất mạch vs công thức trên mọi cỡ"),
+                  ("A2-qubit", str(max(passed)) if passed else "—", "cỡ mạch lớn nhất đã PASS")]
+        if not args.with27:
+            notes.append("27 qubit chưa chạy: thêm --with27 --gpu (bạn đã chạy PASS trước đó — điền số từ log đó nếu muốn).")
+    notes.append(f"thời gian {time.time()-t0:.0f}s")
+    ec.fill_block("exp_A_law.py", items, notes)
+    ec.save("exp_A.json", {"A1": {"zmax": zmax, "dmax": dmax, "ksmax": ksmax, "n_total": tot},
+                           "A2": {str(k): v for k, v in res.items()}})
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+#!/usr/bin/env bash
+# Chạy toàn bộ thí nghiệm. Dùng:  bash run_all.sh quick     hoặc     bash run_all.sh full [đường_dẫn_lending_club.csv]
+# Một bước lỗi KHÔNG dừng cả lượt chạy: lỗi được ghi lại và in ở cuối.
+set -uo pipefail
+MODE=${1:-quick}
+DATA=${2:-}
+if [ -z "$DATA" ]; then   # tự tìm file Lending Club (.csv.gz hoặc .csv)
+  for f in accepted_2007_to_2018Q4.csv.gz accepted_2007_to_2018Q4.csv; do [ -f "$f" ] && DATA=$f && break; done
+fi
+mkdir -p results_paper
+LOG=results_paper/run_${MODE}_$(date +%Y%m%d_%H%M).log
+FAILED=()
+run() {
+  local t=$SECONDS
+  echo -e "\n######## $* ########" | tee -a "$LOG"
+  python "$@" 2>&1 | tee -a "$LOG"
+  local rc=${PIPESTATUS[0]}
+  echo "######## xong sau $((SECONDS - t))s (mã thoát $rc): $*" | tee -a "$LOG"
+  [ "$rc" -ne 0 ] && FAILED+=("$*")
+  return 0
+}
+
+if [ "$MODE" = "quick" ]; then
+  run exp_A_law.py --n 20000 --skip-circuit
+  run exp_B_bias.py --quick
+  run exp_C_scaling.py --quick
+  run exp_D_giles.py --quick
+  run exp_E_var.py --quick --runs 100
+  if [ -n "$DATA" ] && [ -f "$DATA" ]; then run exp_G_application.py --quick --boot 20 --data "$DATA"; else run exp_G_application.py --quick; fi
+  run exp_F_resources.py
+else
+  GPU=--gpu
+  # Kiểm tra cupy TRƯỚC: không có cupy thì mọi bước "--gpu" lặng lẽ chạy CPU, và mạch 27 qubit mất nhiều giờ.
+  if python -c "import cupy; cupy.zeros(1).sum()" > /dev/null 2>&1; then
+    echo "[ok] cupy chạy được: dùng GPU" | tee -a "$LOG"; W27=--with27
+  else
+    echo "!! KHÔNG dùng được cupy -> chạy CPU, BỎ mạch 27 qubit. Cài: pip install cupy-cuda12x (hoặc cupy-cuda13x)" | tee -a "$LOG"
+    W27=
+  fi
+  [ -n "$DATA" ] && echo "[ok] dữ liệu Lending Club: $DATA" | tee -a "$LOG"
+  run exp_A_law.py $W27 $GPU
+  run exp_B_bias.py $GPU
+  run exp_C_scaling.py $GPU
+  # Độ nhạy theo K (bài hiện KHÔNG dùng; mỗi lần dựng lại toàn bộ các tầng lượng tử). Bỏ comment nếu cần:
+  # run exp_C_scaling.py $GPU --K 1
+  # run exp_C_scaling.py $GPU --K 100
+  run exp_D_giles.py
+  run exp_E_var.py $GPU
+  if [ -n "$DATA" ] && [ -f "$DATA" ]; then run exp_G_application.py $GPU --data "$DATA"; else
+    echo "!! Không thấy $DATA -> exp_G dùng THAM SỐ MẶC ĐỊNH (không được ghi là hiệu chỉnh)" | tee -a "$LOG"
+    run exp_G_application.py $GPU; fi
+  run exp_F_resources.py $GPU
+  run exp_H_taper.py $GPU                   # biến thể cửa sổ sin (in lệnh exp_F cho bản cửa sổ ở cuối)
+  run exp_F_resources.py $GPU --r 1 --m 9 --k 12 --tag t --taper --skip-sector   # kiểm tra m,k với dòng cuối của exp_H
+  run exp_I_adaptive_taper.py $GPU          # bản thích nghi lý tưởng với cửa sổ: điểm cắt với Q-1L-T
+  run exp_A_law.py --taper-only $GPU        # mạch từng cổng cho biến thể cửa sổ sin (12/15/18/23 qubit, ~25 phút CPU)
+  run exp_J_es.py                           # ES: đồng nhất thức khử chệch, độ chệch chính xác, chi phí (~1 phút)
+fi
+echo -e "\nXong sau $((SECONDS / 60)) phút. Mọi khối 'ĐIỀN VÀO BÀI' nằm trong $LOG"
+if [ ${#FAILED[@]} -gt 0 ]; then
+  echo "!! CÁC BƯỚC LỖI (xem log):" | tee -a "$LOG"; printf '   %s\n' "${FAILED[@]}" | tee -a "$LOG"
+else
+  echo "[ok] mọi bước chạy thành công" | tee -a "$LOG"
+fi
+grep -n "^\[\[" "$LOG" > results_paper/DIEN_VAO_BAI_${MODE}.txt || true
+echo "Bảng tóm tắt các mã: results_paper/DIEN_VAO_BAI_${MODE}.txt"
+
+
+
+
+
+
+
+
+#!/usr/bin/env python3
+"""
 exp_A_law.py — Mục 6 / Bảng 2: kiểm chứng luật của QAE dịch pha ngẫu nhiên.
 
 Phần A1 (công thức Bổ đề 1 vs lấy mẫu trực tiếp):
