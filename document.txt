@@ -1,5 +1,191 @@
 #!/usr/bin/env python3
 """
+exp_A_law.py — Mục 6 / Bảng 2: kiểm chứng luật của QAE dịch pha ngẫu nhiên.
+
+Phần A1 (công thức Bổ đề 1 vs lấy mẫu trực tiếp):
+  Với mỗi (a, m): rút phi ~ U[0, 1/M), mô phỏng TRỰC TIẾP QPE trên phép quay Grover 2 chiều với
+  unita e^{2 pi i phi} Q (không dùng công thức Fejér), lấy mẫu y, tính theta_hat = fold(y/M - phi),
+  cờ = [theta_hat > theta_c]. So tần suất cờ với P1 đóng (qnested_week1.flag_prob) bằng điểm z,
+  và so phân phối của theta_hat với luật đóng bằng thống kê KS.
+Phần A2 (mạch statevector từng cổng): gọi qnested_week2_circuit.py ở các cỡ 16/20/23(/27) qubit và đọc
+  ba phép kiểm tra (1) |P(F=1) mạch - công thức|, (2) TV thanh ghi pha, (3) z trung bình theo pha.
+
+Dùng:
+  python exp_A_law.py                  # A1 + A2 ở 16, 20, 23 qubit (CPU, vài phút)
+  python exp_A_law.py --with27 --gpu   # thêm 27 qubit (cần cupy, ~4 GB statevector)
+  python exp_A_law.py --skip-circuit   # chỉ A1
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import exp_common as ec  # noqa: E402
+import qnested_week1 as w1  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def grover_states(a, M):
+    """Q^j psi for j = 0..M-1 on the 2-dim invariant subspace (direct matrix powers, no Fejér formula)."""
+    th = np.arcsin(np.sqrt(a))
+    Q = np.array([[np.cos(2 * th), -np.sin(2 * th)], [np.sin(2 * th), np.cos(2 * th)]])
+    v = np.array([np.sqrt(1 - a), np.sqrt(a)])
+    S = np.empty((M, 2))
+    for j in range(M):
+        S[j] = v
+        v = Q @ v
+    return S
+
+
+def sample_shifted_qae(a, m, n, rng, chunk=4096):
+    """n samples of theta_hat from phase-shifted canonical QAE, by direct QPE simulation."""
+    M = 2 ** m
+    S = grover_states(a, M).astype(complex)                     # (M, 2)
+    j = np.arange(M)
+    out = np.empty(n)
+    for s in range(0, n, chunk):
+        k = min(chunk, n - s)
+        phi = rng.uniform(0, 1.0 / M, k)
+        ph = np.exp(2j * np.pi * phi[:, None] * j[None, :])        # controlled-(e^{2 pi i phi} Q)^j phases
+        amp = np.fft.fft(ph[:, :, None] * S[None, :, :], axis=1) / M   # sum_j e^{-2 pi i j y/M} ...
+        P = (np.abs(amp) ** 2).sum(2)
+        P /= P.sum(1, keepdims=True)
+        cdf = np.cumsum(P, 1)
+        y = (cdf < rng.uniform(size=(k, 1))).sum(1)
+        y = np.minimum(y, M - 1)
+        t = np.mod(y / M - phi, 1.0)
+        out[s:s + k] = np.minimum(t, 1 - t)
+    return out
+
+
+def closed_cdf(a, m, t):
+    """P(theta_hat <= t) from the closed form: 1 - P1 with threshold sin^2(pi t)."""
+    t = np.asarray(t, float)
+    out = np.empty_like(t)
+    for i, tt in enumerate(t):
+        if tt <= 0:
+            out[i] = 0.0
+        elif tt >= 0.5:
+            out[i] = 1.0
+        else:
+            out[i] = 1 - w1.flag_prob(np.array([a]), m, float(np.sin(np.pi * tt) ** 2))[0]
+    return out
+
+
+def part_A1(n, seed):
+    rng = np.random.default_rng(seed)
+    c = 0.07
+    tc = np.arcsin(np.sqrt(c)) / np.pi
+    zmax, dmax, ksmax, tot = 0.0, 0.0, 0.0, 0
+    print("[A1] công thức đóng vs lấy mẫu QPE dịch pha trực tiếp")
+    for m in (3, 5, 7):
+        M = 2 ** m
+        for a in [c * 0.5, c * 0.9, c, c * 1.1, c * 2, 0.3, 0.6, 0.9]:
+            # also put some amplitudes within a lattice cell of the threshold
+            th_hat = sample_shifted_qae(a, m, n, rng)
+            f = (th_hat > tc).mean()
+            p1 = float(w1.flag_prob(np.array([a]), m, c)[0])
+            se = np.sqrt(max(p1 * (1 - p1), 1e-12) / n)
+            z = abs(f - p1) / se
+            grid_t = np.linspace(0, 0.5, 41)[1:-1]
+            emp = (th_hat[None, :] <= grid_t[:, None]).mean(1)
+            ks = np.abs(emp - closed_cdf(a, m, grid_t)).max() * np.sqrt(n)
+            zmax, dmax, ksmax = max(zmax, z), max(dmax, abs(f - p1)), max(ksmax, ks)
+            tot += n
+            print(f"   m={m} M={M:4d} a={a:.4f}: cờ {f:.5f} vs P1 {p1:.5f}  z={z:5.2f}   sqrt(n)*KS={ks:.2f}")
+    return zmax, dmax, ksmax, tot
+
+
+def run_circuit(nx, m, r, gpu, n_phi, taper=False):
+    cmd = [sys.executable, os.path.join(HERE, "qnested_week2_circuit.py"), "--nx", str(nx), "--m", str(m),
+           "--r", str(r), "--n-phi", str(n_phi)] + (["--gpu"] if gpu else []) + (["--taper"] if taper else [])
+    t = time.time()
+    out = subprocess.run(cmd, capture_output=True, text=True, cwd=HERE).stdout
+    g = lambda pat: (re.search(pat, out) or [None, None])[1]
+    diff = g(r"max \|diff\| = ([0-9.eE+-]+)")
+    tv = g(r"max TV = ([0-9.eE+-]+)")
+    z = g(r"z = ([0-9.]+) \(< 3\)")
+    nq = nx + r * (m + 1) + 1
+    ok = "KL: ĐẠT" in out
+    print(f"[A2{'T' if taper else ''}] {nq} qubit (n_x={nx}, m={m}, r={r}): |diff|={diff} TV={tv} z={z} -> {'PASS' if ok else 'FAIL'} "
+          f"({time.time()-t:.0f}s)")
+    if diff is None:
+        print(out[-2000:])
+    return nq, diff, tv, z, ok
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--n", type=int, default=200_000, help="số mẫu cho mỗi cặp (a, m) ở A1")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--skip-circuit", action="store_true")
+    ap.add_argument("--with27", action="store_true")
+    ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--n-phi", type=int, default=24)
+    ap.add_argument("--taper-only", action="store_true", help="chỉ chạy kiểm chứng mạch cho biến thể cửa sổ sin")
+    args = ap.parse_args()
+    t0 = time.time()
+    # A2T: gate-level check of the sine-window variant (Corollary 2)
+    if args.taper_only:
+        resT = {}
+        for nx, m, r in [(4, 6, 1), (5, 8, 1), (6, 10, 1), (4, 5, 3)]:
+            nq = nx + r * (m + 1) + 1
+            # small circuits are cheap: 400 phase draws make the check-3 standard error reliable (as in the paper)
+            resT[(nq, r)] = run_circuit(nx, m, r, args.gpu, 400 if nq <= 15 else args.n_phi, taper=True)
+        items = []
+        for (nq, r), (_, diff, tv, z, ok) in resT.items():
+            items += [(f"A2T-{nq}", diff or "—", f"cửa sổ sin, r={r}: max |P(F=1) mạch - công thức|, {nq} qubit"),
+                      (f"A2T-{nq}tv", tv or "—", f"cửa sổ sin: max TV, {nq} qubit"),
+                      (f"A2T-{nq}z", z or "—", f"cửa sổ sin: z phép 3, {nq} qubit")]
+        worst = max((float(v[1]) for v in resT.values() if v[1] is not None), default=np.nan)
+        items.append(("A2T", f"{worst:.1e}", "sai lệch lớn nhất mạch cửa sổ vs công thức"))
+        ec.fill_block("exp_A_law.py --taper-only", items, [f"thời gian {time.time()-t0:.0f}s"])
+        return
+    zmax, dmax, ksmax, tot = part_A1(args.n, args.seed)
+    items = [("A1", f"max z = {zmax:.2f}", "lệch tần suất cờ vs công thức (điểm z lớn nhất trên 24 cấu hình)"),
+             ("A1-n", f"{tot:.1e}", "tổng số mẫu QPE trực tiếp")]
+    notes = [f"A1: max |tần suất - P1| = {dmax:.1e}; max sqrt(n)*KS của theta_hat = {ksmax:.2f} "
+             f"(KS 1% ~ 1.63; 24 cấu hình nên vài giá trị ~1.5 là bình thường)"]
+    res = {}
+    if not args.skip_circuit:
+        sizes = [(3, 3, 3), (4, 4, 3), (4, 5, 3)] + ([(5, 6, 3)] if args.with27 else [])
+        for nx, m, r in sizes:
+            res[nx + r * (m + 1) + 1] = run_circuit(nx, m, r, args.gpu, args.n_phi)
+        for nq, (_, diff, tv, z, ok) in res.items():
+            items += [(f"A2-{nq}", diff or "—", f"max |P(F=1) mạch - công thức|, {nq} qubit"),
+                      (f"A2-{nq}tv", tv or "—", f"max TV thanh ghi pha, {nq} qubit"),
+                      (f"A2-{nq}z", z or "—", f"z phép 3, {nq} qubit")]
+        passed = [nq for nq, v in res.items() if v[4]]
+        worst = max((float(v[1]) for v in res.values() if v[1] is not None), default=np.nan)
+        items += [("A2", f"{worst:.1e}", "sai lệch lớn nhất mạch vs công thức trên mọi cỡ"),
+                  ("A2-qubit", str(max(passed)) if passed else "—", "cỡ mạch lớn nhất đã PASS")]
+        if not args.with27:
+            notes.append("27 qubit chưa chạy: thêm --with27 --gpu (bạn đã chạy PASS trước đó — điền số từ log đó nếu muốn).")
+    notes.append(f"thời gian {time.time()-t0:.0f}s")
+    ec.fill_block("exp_A_law.py", items, notes)
+    ec.save("exp_A.json", {"A1": {"zmax": zmax, "dmax": dmax, "ksmax": ksmax, "n_total": tot},
+                           "A2": {str(k): v for k, v in res.items()}})
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+#!/usr/bin/env python3
+"""
 exp_G_application.py — Mục 8 / Bảng 5 / Hình 5: danh mục tín dụng 5 ngành có lây lan, hiệu chỉnh từ Lending Club.
 
 MÔ HÌNH (một kỳ của mô hình = kỳ hạn 36 tháng của khoản vay):
