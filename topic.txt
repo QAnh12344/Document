@@ -1,3 +1,27 @@
+python experiments_v2.py --phase 3 --datasets Small_HI --seeds 0 1 2 \
+  --exps pna pna_dev5 full pna_dev \
+  --gpus 1 --parallel 12 --adaptive --csv_template "data/{dataset}.csv" --config_pt config.pt \
+  --extra "--num_workers 6 --eval_every 2 --select_metric pr_auc" --out_dir runs_v3 --cache_dir cache
+
+python analyze_v2.py summary --runs runs_v3
+python analyze_v2.py compare --runs runs_v3 --main full --others pna pna_dev5 pna_dev --metric f1_tuned
+python analyze_v2.py tail --runs runs_v3 --main pna --exps pna pna_dev5 full pna_dev
+python analyze_v2.py strata --runs runs_v3 --exps pna full
+
+
+
+python experiments_v2.py --phase 3 --datasets Small_HI --seeds 0 1 2 \
+  --exps pbcc_postln pbcc_dev5 full_shuffle_profile full_shuffle_dev pbcc_postln_dev \
+    full_loo_f_tc full_loo_f_std full_loo_f_vol full_loo_f_mv full_loo_f_sk full_loo_f_dur \
+    full_dloo_z_new_max full_dloo_z_new_min full_dloo_gap_now full_dloo_fmt_usual full_dloo_z_dev \
+    full_temp1 full_temp10 full_clip1 full_clip5 full_norm_bn full_norm_none \
+  --gpus 1 --parallel 24 --adaptive --csv_template "data/{dataset}.csv" --config_pt config.pt \
+  --extra "--num_workers 6 --eval_every 2 --select_metric pr_auc" --out_dir runs_v3 --cache_dir cache
+
+python analyze_v2.py desc_corr --datasets Small_HI --cache_dir cache
+
+
+
 #!/usr/bin/env python
 """
 mix_probe.py - check BEFORE training whether "context-conditioned aggregator mixing" (pbcc_mix) can help.
