@@ -1,3 +1,264 @@
+#!/usr/bin/env python
+"""
+mix_probe.py - check BEFORE training whether "context-conditioned aggregator mixing" (pbcc_mix) can help.
+CPU, a few minutes, reads data + saved PNA predictions, writes only to runs_probe/.
+
+A. PREMISE (from the saved PNA predictions)
+   pbcc_mix only changes how the PARALLEL transactions of a pair are summarised. For a pair with a single
+   transaction mean = min = max and std = 0, so mixing cannot change anything there.
+   -> where are the laundering transactions PNA misses?  By the number of transactions the pair already had
+      (causal prefix count n, including the transaction itself).
+      If almost all missed laundering sits in pairs with n = 1, pbcc_mix cannot help: stop here.
+
+B. MECHANISM (offline, no GNN)
+   Per transaction, PNA-like statistics of its pair's past transactions (mean/min/max/std of log amount and of
+   log time gaps) and a pair context (n = 1 / 2-4 / >=5 regular / >=5 bursty).
+     uniform : logistic regression on [stats, context dummies]          (one fixed way of combining the stats)
+     mixed   : logistic regression on [stats, stats x context dummies]  (the weights of the stats depend on the
+                                                                          context = what pbcc_mix does)
+   B1: trained on train, scored on validation and on the normal test period (tail removed).
+   B2: on top of the PNA score, 2-fold by time inside the normal test period: does stats x context add more
+       than stats alone?
+   If 'mixed' beats 'uniform' clearly (>= +1 pp PR-AUC), context-dependent summarising carries signal.
+
+  python mix_probe.py --csv data/Small_HI.csv --dataset Small_HI --exp pna
+"""
+import argparse
+import glob
+import itertools
+import os
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import sklearn.metrics as skm
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+
+warnings.filterwarnings("ignore")
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def temporal_split(ts, split_per=(0.6, 0.2, 0.2)):          # identical to train.py
+    n_days = int(ts.max() / 86400 + 1)
+    day_inds = [np.nonzero((ts >= d * 86400) & (ts < (d + 1) * 86400))[0] for d in range(n_days)]
+    d_ts = np.array([len(x) for x in day_inds])
+    best = None
+    for i, j in itertools.combinations(range(len(d_ts)), 2):
+        tot = [d_ts[:i].sum(), d_ts[i:j].sum(), d_ts[j:].sum()]
+        s = sum(tot)
+        sc = max(abs(v / s - t) / t for v, t in zip(tot, split_per))
+        if best is None or sc < best[0]:
+            best = (sc, i, j)
+    _, i, j = best
+    cat = lambda r: np.concatenate([day_inds[d] for d in r]) if len(r) else np.empty(0, int)
+    return cat(range(i)), cat(range(i, j)), cat(range(j, len(d_ts)))
+
+
+def prauc(y, p):
+    pr, rc, _ = skm.precision_recall_curve(y, p)
+    return skm.auc(rc, pr) * 100
+
+
+def logit(p):
+    p = np.clip(p.astype(np.float64), 1e-7, 1 - 1e-7)
+    return np.log(p / (1 - p))
+
+
+def pair_prefix_stats(src, dst, t, z):
+    """Causal per-pair statistics (prefix including the transaction itself)."""
+    E = len(src)
+    N = int(max(src.max(), dst.max())) + 1
+    pair = src * N + dst
+    o = np.lexsort((np.arange(E), t, pair))
+    p, tt, zz = pair[o], t[o].astype(np.float64), z[o]
+    new = np.r_[True, p[1:] != p[:-1]]
+    grp = np.cumsum(new) - 1
+    first = np.flatnonzero(new)
+    n = np.arange(E) - first[grp] + 1                                   # 1, 2, 3, ... inside the pair
+    gap = np.where(new, np.nan, np.r_[0.0, np.diff(tt)])
+    lg = np.log1p(np.nan_to_num(gap, nan=0.0) / 60.0)                   # log(1 + minutes)
+    df = pd.DataFrame(dict(g=grp, z=zz, lg=np.where(new, np.nan, lg)))
+    out = {}
+    gz = df.groupby("g")["z"]
+    out["z_mean"] = (gz.cumsum() / n).to_numpy()
+    out["z_min"] = gz.cummin().to_numpy()
+    out["z_max"] = gz.cummax().to_numpy()
+    z2 = df.assign(z2=df.z ** 2).groupby("g")["z2"].cumsum().to_numpy()
+    out["z_std"] = np.sqrt(np.clip(z2 / n - out["z_mean"] ** 2, 0, None))
+    glg = df.groupby("g")["lg"]
+    m = np.maximum(n - 1, 1)
+    s1 = glg.cumsum().to_numpy()                                         # NaN-skipping cumulative sums
+    s2 = df.assign(l2=df.lg ** 2).groupby("g")["l2"].cumsum().to_numpy()
+    out["gap_mean"] = np.where(n > 1, s1 / m, 0.0)
+    out["gap_min"] = np.where(n > 1, glg.cummin().to_numpy(), 0.0)
+    out["gap_max"] = np.where(n > 1, glg.cummax().to_numpy(), 0.0)
+    out["gap_std"] = np.where(n > 1, np.sqrt(np.clip(s2 / m - out["gap_mean"] ** 2, 0, None)), 0.0)
+    raw_gap = pd.Series(np.nan_to_num(gap, nan=0.0)).groupby(grp)
+    gm = raw_gap.cumsum().to_numpy() / m
+    gs = np.sqrt(np.clip(pd.Series(np.nan_to_num(gap, nan=0.0) ** 2).groupby(grp).cumsum().to_numpy() / m - gm ** 2, 0, None))
+    cv = np.where((n > 2) & (gm > 0), gs / np.maximum(gm, 1e-9), np.nan)
+    res = pd.DataFrame({k: np.nan_to_num(v, nan=0.0) for k, v in out.items()})
+    res["n"] = n
+    res["cv"] = cv
+    back = np.empty(E, np.int64)
+    back[o] = np.arange(E)
+    return res.iloc[back].reset_index(drop=True)
+
+
+def context_of(n, cv, cv_split):
+    c = np.zeros(len(n), np.int64)                                       # 0: n = 1
+    c[(n >= 2) & (n <= 4)] = 1                                           # 1: 2-4 transactions
+    many = n >= 5
+    c[many & ~(cv >= cv_split)] = 2                                      # 2: >= 5, regular
+    c[many & (cv >= cv_split)] = 3                                       # 3: >= 5, bursty
+    return c
+
+
+CTX_NAMES = ["n=1", "n=2-4", "n>=5 regular", "n>=5 bursty"]
+STATS = ["z_mean", "z_min", "z_max", "z_std", "gap_mean", "gap_min", "gap_max", "gap_std"]
+
+
+def design(S, c, mixed):
+    X = S[STATS].to_numpy(np.float64)
+    D = np.eye(4)[c]
+    if mixed:
+        return np.hstack([X] + [X * D[:, [k]] for k in range(4)] + [D])
+    return np.hstack([X, D])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--csv", required=True)
+    ap.add_argument("--dataset", required=True)
+    ap.add_argument("--exp", default="pna")
+    ap.add_argument("--runs", default="runs")
+    ap.add_argument("--out_dir", default="runs_probe")
+    args = ap.parse_args()
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    df = pd.read_csv(args.csv)
+    ts = df["Timestamp"].to_numpy()
+    t = (ts - ts.min()).astype(np.int64)
+    y = df["Is Laundering"].to_numpy().astype(np.int64)
+    src, dst = df["from_id"].to_numpy().astype(np.int64), df["to_id"].to_numpy().astype(np.int64)
+    z = np.log1p(df["Amount Received"].to_numpy().astype(np.float64).clip(0))
+    day = t // 86400
+    cnt = np.bincount(day)
+    med = np.median(cnt[cnt > 0])
+    tail_day = next(d for d in range(len(cnt) + 1) if (cnt[d:] < 0.01 * med).all())
+    tr, va, te = temporal_split(t)
+    log(f"{len(df)} transactions; split {len(tr)}/{len(va)}/{len(te)}; near-empty tail from day {tail_day}")
+
+    cache = os.path.join(args.out_dir, f"{args.dataset}_pairstats.pkl")
+    if os.path.exists(cache):
+        S = pd.read_pickle(cache)
+    else:
+        log("causal per-pair statistics ...")
+        S = pair_prefix_stats(src, dst, t, z)
+        S.to_pickle(cache)
+    n = S["n"].to_numpy()
+    cv_split = float(np.nanmedian(S["cv"].to_numpy()[tr][n[tr] >= 5]))
+    c = context_of(n, S["cv"].to_numpy(), cv_split)
+
+    # ---------------- A. premise ----------------
+    files = sorted(glob.glob(os.path.join(args.runs, "preds", f"{args.dataset}__{args.exp}__s*.npz")))
+    if not files:
+        raise SystemExit(f"no predictions {args.runs}/preds/{args.dataset}__{args.exp}__s*.npz")
+    print(f"\n=== A. Where are the laundering transactions {args.exp} misses? ({len(files)} seeds, threshold chosen on val) ===")
+    rows = []
+    for f in files:
+        zf = np.load(f)
+        pr, rc, th = skm.precision_recall_curve(zf["val_y"], zf["val_prob"])
+        f1 = 2 * pr[:-1] * rc[:-1] / np.clip(pr[:-1] + rc[:-1], 1e-12, None)
+        thr = th[int(np.argmax(f1))]
+        tg, tp, ty = zf["test_gid"], zf["test_prob"], zf["test_y"].astype(bool)
+        for part, m in (("all", np.ones(len(tg), bool)), ("normal", day[tg] < tail_day)):
+            for k in range(4):
+                mk = m & (c[tg] == k)
+                pos = ty & mk
+                rows.append(dict(seed=f, part=part, context=CTX_NAMES[k], laundering=int(pos.sum()),
+                                 missed=int((pos & (tp < thr)).sum()), normal_tx=int((~ty & mk).sum())))
+    A = pd.DataFrame(rows).groupby(["part", "context"], sort=False)[["laundering", "missed", "normal_tx"]].mean()
+    for part in ("all", "normal"):
+        sub = A.loc[part].copy()
+        sub["recall_%"] = 100 * (1 - sub["missed"] / sub["laundering"].clip(lower=1))
+        sub["share_of_missed_%"] = 100 * sub["missed"] / max(sub["missed"].sum(), 1)
+        print(f"\n  [{part} test]")
+        print(sub.round(1).to_string())
+    normal = A.loc["normal"]
+    multi_share = 100 * normal["missed"].iloc[1:].sum() / max(normal["missed"].sum(), 1)
+    print(f"\n  -> {multi_share:.1f}% of the laundering PNA misses (normal test) is in pairs with >= 2 transactions.")
+    print("     Only this part can be changed by pbcc_mix. Below ~30%: the idea has little room.")
+
+    # ---------------- B1. mechanism without the GNN ----------------
+    print("\n=== B1. Pair statistics only: fixed combination (uniform) vs context-dependent combination (mixed) ===")
+    rng = np.random.default_rng(0)
+    neg = tr[y[tr] == 0]
+    sub_tr = np.r_[tr[y[tr] == 1], rng.choice(neg, size=min(len(neg), 400_000), replace=False)]
+    te_n = te[day[te] < tail_day]
+    res = {}
+    for mixed in (False, True):
+        Xtr = design(S.iloc[sub_tr], c[sub_tr], mixed)
+        sc = StandardScaler().fit(Xtr)
+        m = LogisticRegression(max_iter=3000, C=1.0).fit(sc.transform(Xtr), y[sub_tr])
+        for name, idx in (("val", va), ("test_normal", te_n)):
+            p = m.predict_proba(sc.transform(design(S.iloc[idx], c[idx], mixed)))[:, 1]
+            res[(mixed, name)] = prauc(y[idx], p)
+            res[(mixed, name, "ctx")] = [prauc(y[idx][c[idx] == k], p[c[idx] == k]) if y[idx][c[idx] == k].sum() else np.nan
+                                         for k in range(4)]
+    base = y[te_n].mean() * 100
+    for name in ("val", "test_normal"):
+        print(f"  {name:12s}: uniform {res[(False, name)]:6.2f}   mixed {res[(True, name)]:6.2f}   "
+              f"delta {res[(True, name)] - res[(False, name)]:+.2f} pp   (random = {base:.3f})")
+    print("  per context, test_normal PR-AUC (uniform -> mixed): " + ", ".join(
+        f"{CTX_NAMES[k]}: {res[(False, 'test_normal', 'ctx')][k]:.2f}->{res[(True, 'test_normal', 'ctx')][k]:.2f}"
+        for k in range(4)))
+
+    # ---------------- B2. on top of the PNA score, inside the normal test period ----------------
+    print(f"\n=== B2. On top of the {args.exp} score, 2-fold by time inside the normal test period ===")
+    out = []
+    for f in files:
+        zf = np.load(f)
+        tg, tp, ty = zf["test_gid"], zf["test_prob"], zf["test_y"].astype(int)
+        keep = day[tg] < tail_day
+        tg, tp, ty = tg[keep], tp[keep], ty[keep]
+        o = np.argsort(tg, kind="stable")
+        halves = (o[: len(o) // 2], o[len(o) // 2:])
+        for fit_i, ev_i in ((halves[0], halves[1]), (halves[1], halves[0])):
+            if ty[fit_i].sum() < 20 or ty[ev_i].sum() < 20:
+                continue
+            rec = dict(seed=os.path.basename(f), only=prauc(ty[ev_i], tp[ev_i]))
+            for mixed in (False, True):
+                Xf = np.column_stack([logit(tp[fit_i]), design(S.iloc[tg[fit_i]], c[tg[fit_i]], mixed)])
+                Xe = np.column_stack([logit(tp[ev_i]), design(S.iloc[tg[ev_i]], c[tg[ev_i]], mixed)])
+                sc = StandardScaler().fit(Xf)
+                m = LogisticRegression(max_iter=3000, C=0.5).fit(sc.transform(Xf), ty[fit_i])
+                rec["mixed" if mixed else "uniform"] = prauc(ty[ev_i], m.predict_proba(sc.transform(Xe))[:, 1])
+            out.append(rec)
+    B = pd.DataFrame(out)
+    if len(B):
+        print(f"  {args.exp} only {B['only'].mean():6.2f} | + stats (uniform) {B['uniform'].mean():6.2f} | "
+              f"+ stats x context (mixed) {B['mixed'].mean():6.2f}")
+        d = B["mixed"] - B["uniform"]
+        print(f"  mixed - uniform: {d.mean():+.2f} pp, better in {(d > 0).sum()}/{len(d)} (seed x fold)")
+    pd.DataFrame(rows).to_csv(os.path.join(args.out_dir, f"{args.dataset}_mixprobe_A.csv"), index=False)
+    B.to_csv(os.path.join(args.out_dir, f"{args.dataset}_mixprobe_B2.csv"), index=False)
+    print("\nDecision: run pbcc_mix only if (A) >= ~30% of the missed laundering is in multi-transaction pairs AND "
+          "(B1 or B2) mixed beats uniform by >= ~1 pp.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
 สุขภาพและการแพทย์
 การเงินและการลงทุน
 การท่องเที่ยวและการสำรวจ
