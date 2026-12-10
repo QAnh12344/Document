@@ -1,3 +1,305 @@
+#!/usr/bin/env python
+"""
+flow_probe.py - cheap test (CPU, minutes, no GNN training) of whether CAUSAL FLOW-MATCHING information
+adds anything to what PNA already knows.
+
+For every transaction e = (u -> v, t, a) it looks only at the past of the sender u:
+  * the K most recent transactions INTO u strictly before t (candidates for the money being forwarded)
+  * amount similarity  sim = 1 - |a - a'| / max(a, a')   (amounts in one common currency)
+  * delay              dt  = t - t'
+  * sums of the last k inflows vs a (fan-in then forward), inflow / outflow of u in the last 24 h, ...
+and pair context (how many earlier transactions u -> v already had).
+
+Then, using the saved PNA predictions (runs/preds/<dataset>__pna__s*.npz):
+  1. each flow feature alone: PR-AUC on the test set
+  2. laundering transactions that PNA MISSES vs those it catches: are flow features different?
+  3. stacking: logistic regression / small boosted trees fitted on VALIDATION with
+        M0: PNA score only            M1: PNA score + flow features
+     evaluated on TEST (PR-AUC, F1 at a validation-chosen threshold), per seed, paired.
+     If M1 > M0 clearly, flow matching carries information PNA does not have -> worth building into the GNN.
+
+  python flow_probe.py --csv data/Small_HI.csv --dataset Small_HI --exp pna
+  (outputs in runs_probe/, nothing else is touched)
+"""
+import argparse
+import glob
+import os
+import time
+
+import numpy as np
+import pandas as pd
+import sklearn.metrics as skm
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def exchange_rates(cs, a_s, cr, a_r, ref, K):
+    m = (cs != cr) & (a_s > 0) & (a_r > 0)
+    pairs = pd.DataFrame(dict(a=cs[m], b=cr[m], r=a_r[m] / a_s[m])).groupby(["a", "b"])["r"].median()
+    rate = np.full(K, np.nan)
+    rate[ref] = 1.0
+    for _ in range(K + 1):
+        changed = False
+        for (a, b), r in pairs.items():
+            if np.isnan(rate[b]) and not np.isnan(rate[a]):
+                rate[b], changed = rate[a] * r, True
+            elif np.isnan(rate[a]) and not np.isnan(rate[b]):
+                rate[a], changed = rate[b] / r, True
+        if not changed:
+            break
+    rate[np.isnan(rate)] = 1.0
+    return rate
+
+
+def codes(x):
+    x = np.asarray(x)
+    if np.issubdtype(x.dtype, np.integer):
+        return x.astype(np.int64)
+    return pd.Categorical(x).codes.astype(np.int64)
+
+
+# ---------------------------------------------------------------------------
+def flow_features(src, dst, t, amt, cur_s, cur_r, fmt, K=16, window=86400, strict=True, chunk=1_000_000):
+    """Causal flow-matching features for every transaction (only the sender's past is used)."""
+    E = len(src)
+    N = int(max(src.max(), dst.max())) + 1
+    T1 = int(t.max()) + 2
+    # incoming transactions sorted by (receiver, time, row)
+    inc = np.lexsort((np.arange(E), t, dst))
+    in_key = dst[inc] * T1 + t[inc]
+    in_amt = amt[inc]
+    in_t = t[inc]
+    in_cur = cur_r[inc]
+    in_fmt = fmt[inc]
+    in_row = inc
+    in_cs = np.r_[0.0, np.cumsum(in_amt)]
+    in_start = np.r_[0, np.cumsum(np.bincount(dst, minlength=N))][:-1]
+    # outgoing transactions sorted by (sender, time)
+    out = np.lexsort((np.arange(E), t, src))
+    out_key = src[out] * T1 + t[out]
+    out_cs = np.r_[0.0, np.cumsum(amt[out])]
+    # pair prefix count (earlier transactions on the same u -> v)
+    pair = src * N + dst
+    po = np.lexsort((np.arange(E), t, pair))
+    ps = pair[po]
+    first = np.r_[0, np.flatnonzero(ps[1:] != ps[:-1]) + 1]
+    rank = np.arange(E) - np.repeat(first, np.diff(np.r_[first, E]))
+    pair_prev = np.empty(E, np.int64)
+    pair_prev[po] = rank                                   # (ties at the same minute counted as earlier)
+
+    F = {k: np.full(E, np.nan, np.float32) for k in (
+        "best_sim", "best_sim_delay_h", "best_score_1h", "best_score_6h", "best_score_24h",
+        "last_ratio", "last_delay_h", "best_cumsum_err", "best_cumsum_k", "n_in_24h",
+        "inflow_24h_over_a", "outflow_24h_over_inflow", "same_cur_best", "n_candidates")}
+    side = "left" if strict else "right"
+    for lo in range(0, E, chunk):
+        hi = min(E, lo + chunk)
+        u, tt, a = src[lo:hi], t[lo:hi], amt[lo:hi]
+        rows = np.arange(lo, hi)
+        q = u * T1 + tt
+        pos = np.searchsorted(in_key, q, side=side)                 # candidates are in_*[start:pos]
+        start = in_start[u]
+        navail = pos - start
+        # K most recent candidates: indices pos-1, pos-2, ..., pos-K
+        ks = np.arange(1, K + 1)
+        idx = pos[:, None] - ks[None, :]
+        valid = idx >= start[:, None]
+        idx_c = np.where(valid, idx, 0)
+        valid &= in_row[idx_c] != rows[:, None]                      # never the transaction itself
+        a_in = np.where(valid, in_amt[idx_c], np.nan)
+        dt_h = np.where(valid, (tt[:, None] - in_t[idx_c]) / 3600.0, np.nan)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            sim = 1.0 - np.abs(a[:, None] - a_in) / np.maximum(a[:, None], a_in)
+            sim = np.where(valid, np.clip(sim, 0, 1), np.nan)
+            has = valid.any(1)
+            simz = np.where(valid, sim, -1.0)
+            jb = simz.argmax(1)
+            r_ = np.arange(hi - lo)
+            F["best_sim"][lo:hi] = np.where(has, sim[r_, jb], np.nan)
+            F["best_sim_delay_h"][lo:hi] = np.where(has, dt_h[r_, jb], np.nan)
+            F["same_cur_best"][lo:hi] = np.where(has, (in_cur[idx_c[r_, jb]] == cur_s[lo:hi]).astype(np.float32), np.nan)
+            for tau, name in ((1, "best_score_1h"), (6, "best_score_6h"), (24, "best_score_24h")):
+                sc = np.where(valid, sim * np.exp(-np.nan_to_num(dt_h) / tau), -1.0)
+                F[name][lo:hi] = np.where(has, sc.max(1), np.nan)
+            F["last_ratio"][lo:hi] = np.where(valid[:, 0], a / a_in[:, 0], np.nan)
+            F["last_delay_h"][lo:hi] = np.where(valid[:, 0], dt_h[:, 0], np.nan)
+            cs = np.nancumsum(np.where(valid, a_in, 0.0), 1)
+            err = np.where(valid, np.abs(cs - a[:, None]) / a[:, None], np.inf)
+            kb = err.argmin(1)
+            F["best_cumsum_err"][lo:hi] = np.where(has, np.minimum(err[r_, kb], 10.0), np.nan)
+            F["best_cumsum_k"][lo:hi] = np.where(has, kb + 1, np.nan)
+            F["n_candidates"][lo:hi] = np.minimum(navail, K)
+            # 24 h window of the sender: inflow before t, outflow before t
+            plo = np.searchsorted(in_key, u * T1 + np.maximum(tt - window, 0), side="left")
+            inflow = in_cs[pos] - in_cs[plo]
+            F["n_in_24h"][lo:hi] = pos - plo
+            F["inflow_24h_over_a"][lo:hi] = np.where(a > 0, inflow / a, np.nan)
+            qlo = np.searchsorted(out_key, u * T1 + np.maximum(tt - window, 0), side="left")
+            qhi = np.searchsorted(out_key, q, side="left")          # strictly before t
+            outflow = out_cs[qhi] - out_cs[qlo]
+            F["outflow_24h_over_inflow"][lo:hi] = np.where(inflow > 0, outflow / inflow, np.nan)
+        log(f"  flow features {hi}/{E}")
+    F["pair_prev_count"] = pair_prev.astype(np.float32)
+    F["pair_first_contact"] = (pair_prev == 0).astype(np.float32)
+    return pd.DataFrame(F)
+
+
+# ---------------------------------------------------------------------------
+def prauc(y, p):
+    pr, rc, _ = skm.precision_recall_curve(y, p)
+    return skm.auc(rc, pr)
+
+
+def tuned_f1(yv, pv, yt, pt):
+    pr, rc, th = skm.precision_recall_curve(yv, pv)
+    f1 = 2 * pr[:-1] * rc[:-1] / np.clip(pr[:-1] + rc[:-1], 1e-12, None)
+    thr = th[int(np.argmax(f1))]
+    return skm.f1_score(yt, pt >= thr, zero_division=0)
+
+
+def logit(p):
+    p = np.clip(p, 1e-7, 1 - 1e-7)
+    return np.log(p / (1 - p))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--csv", required=True)
+    ap.add_argument("--dataset", required=True)
+    ap.add_argument("--exp", default="pna", help="whose predictions to stack on (e.g. pna, pbcc_causal)")
+    ap.add_argument("--runs", default="runs")
+    ap.add_argument("--out_dir", default="runs_probe")
+    ap.add_argument("--K", type=int, default=16)
+    ap.add_argument("--inclusive", action="store_true", help="also use inflows in the same minute (default: strictly earlier)")
+    args = ap.parse_args()
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    cache = os.path.join(args.out_dir, f"{args.dataset}_flowfeat_K{args.K}{'_incl' if args.inclusive else ''}.parquet.pkl")
+    df = pd.read_csv(args.csv)
+    y = df["Is Laundering"].to_numpy().astype(np.int64)
+    if os.path.exists(cache):
+        FF = pd.read_pickle(cache)
+        log(f"loaded {cache}")
+    else:
+        src, dst = df["from_id"].to_numpy().astype(np.int64), df["to_id"].to_numpy().astype(np.int64)
+        t = (df["Timestamp"] - df["Timestamp"].min()).to_numpy().astype(np.int64)
+        a_r = df["Amount Received"].to_numpy().astype(np.float64)
+        a_s = df["Amount Sent"].to_numpy().astype(np.float64) if "Amount Sent" in df else a_r
+        cr = codes(df["Received Currency"])
+        cs = codes(df["Sent Currency"]) if "Sent Currency" in df else cr
+        fmt = codes(df["Payment Format"])
+        K = int(max(cs.max(), cr.max())) + 1
+        rate = exchange_rates(cs, a_s, cr, a_r, int(np.bincount(cr).argmax()), K)
+        amt = a_r / rate[cr]
+        log(f"{len(df)} transactions; computing causal flow features (K={args.K}) ...")
+        FF = flow_features(src, dst, t, amt, cs, cr, fmt, K=args.K, strict=not args.inclusive)
+        FF.to_pickle(cache)
+    feats = list(FF.columns)
+    X_all = FF.to_numpy(np.float32)
+
+    # ---- which predictions ----
+    files = sorted(glob.glob(os.path.join(args.runs, "preds", f"{args.dataset}__{args.exp}__s*.npz")))
+    if not files:
+        raise SystemExit(f"no predictions {args.runs}/preds/{args.dataset}__{args.exp}__s*.npz")
+    log(f"{len(files)} prediction files of '{args.exp}'")
+
+    # ---- 1. each feature alone on the test set of the first file ----
+    z = np.load(files[0])
+    te = z["test_gid"]
+    yt = y[te]
+    rows = []
+    for j, f in enumerate(feats):
+        x = np.nan_to_num(X_all[te, j], nan=np.nanmedian(X_all[te, j]))
+        pa = prauc(yt, x)
+        pb = prauc(yt, -x)
+        rows.append(dict(feature=f, pr_auc_test=max(pa, pb), direction="+" if pa >= pb else "-",
+                         median_laundering=float(np.nanmedian(X_all[te][yt == 1, j])),
+                         median_normal=float(np.nanmedian(X_all[te][yt == 0, j]))))
+    base_rate = yt.mean()
+    uni = pd.DataFrame(rows).sort_values("pr_auc_test", ascending=False)
+    print(f"\n=== 1. Each flow feature ALONE, test PR-AUC (random = {base_rate:.4f}) ===")
+    print(uni.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+    uni.to_csv(os.path.join(args.out_dir, f"{args.dataset}_univariate.csv"), index=False)
+
+    # ---- 2. missed vs caught laundering ----
+    vg, vp, vy = z["val_gid"], z["val_prob"], z["val_y"]
+    tp = z["test_prob"]
+    pr, rc, th = skm.precision_recall_curve(vy, vp)
+    f1 = 2 * pr[:-1] * rc[:-1] / np.clip(pr[:-1] + rc[:-1], 1e-12, None)
+    thr = th[int(np.argmax(f1))]
+    caught = (yt == 1) & (tp >= thr)
+    missed = (yt == 1) & (tp < thr)
+    fp = (yt == 0) & (tp >= thr)
+    rows = []
+    for j, f in enumerate(feats):
+        col = X_all[te, j]
+        rows.append(dict(feature=f, missed=float(np.nanmedian(col[missed])), caught=float(np.nanmedian(col[caught])),
+                         false_pos=float(np.nanmedian(col[fp])) if fp.any() else np.nan,
+                         normal=float(np.nanmedian(col[yt == 0]))))
+    print(f"\n=== 2. Medians on TEST ({os.path.basename(files[0])}, val-tuned thr={thr:.3f}): "
+          f"{caught.sum()} caught, {missed.sum()} missed laundering, {fp.sum()} false positives ===")
+    print(pd.DataFrame(rows).to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+
+    # ---- 3. stacking on validation, evaluation on test, per seed ----
+    res = []
+    for fpath in files:
+        z = np.load(fpath)
+        vg, vp, vy, tg, tp, ty = (z[k] for k in ("val_gid", "val_prob", "val_y", "test_gid", "test_prob", "test_y"))
+        slog = lambda M: np.sign(M) * np.log1p(np.abs(M))        # tame heavy tails (ratios, delays, counts)
+        Xv = np.column_stack([logit(vp), slog(X_all[vg])])
+        Xt = np.column_stack([logit(tp), slog(X_all[tg])])
+        med = np.nanmedian(Xv, 0)
+        Xv = np.where(np.isnan(Xv), med, Xv)
+        Xt = np.where(np.isnan(Xt), med, Xt)
+        sc = StandardScaler().fit(Xv)
+        Xv_s, Xt_s = sc.transform(Xv), sc.transform(Xt)
+        out = dict(file=os.path.basename(fpath), pr_auc_raw=prauc(ty, tp), f1tuned_raw=tuned_f1(vy, vp, ty, tp))
+        m0 = LogisticRegression(max_iter=2000).fit(Xv_s[:, :1], vy)
+        p0v, p0t = m0.predict_proba(Xv_s[:, :1])[:, 1], m0.predict_proba(Xt_s[:, :1])[:, 1]
+        m1 = LogisticRegression(max_iter=5000, C=1.0).fit(Xv_s, vy)
+        p1v, p1t = m1.predict_proba(Xv_s)[:, 1], m1.predict_proba(Xt_s)[:, 1]
+        g0 = HistGradientBoostingClassifier(max_depth=3, max_iter=200, learning_rate=0.05, random_state=0).fit(Xv[:, :1], vy)
+        g1 = HistGradientBoostingClassifier(max_depth=3, max_iter=200, learning_rate=0.05, random_state=0).fit(Xv, vy)
+        q0v, q0t = g0.predict_proba(Xv[:, :1])[:, 1], g0.predict_proba(Xt[:, :1])[:, 1]
+        q1v, q1t = g1.predict_proba(Xv)[:, 1], g1.predict_proba(Xt)[:, 1]
+        out.update(lr_M0_pr_auc=prauc(ty, p0t), lr_M1_pr_auc=prauc(ty, p1t),
+                   lr_M0_f1tuned=tuned_f1(vy, p0v, ty, p0t), lr_M1_f1tuned=tuned_f1(vy, p1v, ty, p1t),
+                   gb_M0_pr_auc=prauc(ty, q0t), gb_M1_pr_auc=prauc(ty, q1t),
+                   gb_M0_f1tuned=tuned_f1(vy, q0v, ty, q0t), gb_M1_f1tuned=tuned_f1(vy, q1v, ty, q1t))
+        res.append(out)
+        log(f"  {out['file']}: PR-AUC  PNA-only(LR) {out['lr_M0_pr_auc']:.4f} -> +flow(LR) {out['lr_M1_pr_auc']:.4f} | "
+            f"PNA-only(GB) {out['gb_M0_pr_auc']:.4f} -> +flow(GB) {out['gb_M1_pr_auc']:.4f}")
+    R = pd.DataFrame(res)
+    R.to_csv(os.path.join(args.out_dir, f"{args.dataset}_{args.exp}_stacking.csv"), index=False)
+    print(f"\n=== 3. Stacking (fit on VALIDATION, scored on TEST), {len(R)} seeds, mean ± std, in % ===")
+    for name, a, b in (("PR-AUC, logistic", "lr_M0_pr_auc", "lr_M1_pr_auc"),
+                       ("F1 tuned, logistic", "lr_M0_f1tuned", "lr_M1_f1tuned"),
+                       ("PR-AUC, boosted trees", "gb_M0_pr_auc", "gb_M1_pr_auc"),
+                       ("F1 tuned, boosted trees", "gb_M0_f1tuned", "gb_M1_f1tuned")):
+        d = (R[b] - R[a]) * 100
+        print(f"  {name:24s}: {args.exp} only {R[a].mean() * 100:6.2f} ± {R[a].std() * 100:4.2f}   "
+              f"+flow {R[b].mean() * 100:6.2f} ± {R[b].std() * 100:4.2f}   "
+              f"delta {d.mean():+.2f} pp (seeds improved: {(d > 0).sum()}/{len(d)})")
+    print("\nReading: delta of +1 pp or more on most seeds -> flow matching carries information the GNN lacks.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+
 #!/usr/bin/env python3
 """
 exp_G_application.py — Mục 8 / Bảng 5 / Hình 5: danh mục tín dụng 5 ngành có lây lan, hiệu chỉnh từ Lending Club.
