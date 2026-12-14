@@ -1,3 +1,13 @@
+python run_v4.py --list
+python run_v4.py --phase C0 --datasets Small_HI
+python run_v4.py --phase C1 C3 --smoke --datasets Small_HI --seeds 0 --mega_repo mega_repo_v4
+python run_v4.py --phase C0 C1 C2 C3 --mega_repo mega_repo_v4
+python run_v4.py --phase C4 C5 C6 --mega_repo mega_repo_v4
+python run_v4.py --phase C7
+
+
+
+
 python experiments_v2.py --phase 3 --datasets Small_HI --seeds 0 1 2 \
   --exps pna pna_dev5 full pna_dev \
   --gpus 1 --parallel 12 --adaptive --csv_template "data/{dataset}.csv" --config_pt config.pt \
