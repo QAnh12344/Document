@@ -1,3 +1,24 @@
+# 1. Lấy dữ liệu mới
+git lfs install
+git clone https://github.com/chaos-max/TransXion.git
+python convert_v4.py ibm --raw TransXion/data/tx.csv --out data/TransXion.csv
+
+# 2. Chạy thử (bắt buộc, vài phút)
+python run_v4.py --phase C0 --datasets Small_HI
+python run_v4.py --phase C1 C3 --smoke --datasets Small_HI --seeds 0
+
+# 3. Chạy thật, mỗi lệnh một terminal, chạy cùng lúc được
+python run_v4.py --phase C0 C1 C2 C3 C4 C5 --datasets Small_HI Small_LI --train_args "--num_workers 8 --eval_every 2"
+python run_v4.py --phase C0 C1 C2 C3 C4 --datasets Medium_HI --train_args "--num_workers 8 --eval_every 2"
+python run_v4.py --phase C0 C1 C2 C3 C4 --datasets Medium_LI --train_args "--num_workers 8 --eval_every 2"
+python run_v4.py --phase C0 C6 --datasets TransXion --train_args "--num_workers 8 --eval_every 2"
+
+# 4. Khi tất cả xong: toàn bộ bảng và kiểm định
+python run_v4.py --phase C7
+
+
+
+
 python run_v4.py --list
 python run_v4.py --phase C0 --datasets Small_HI
 python run_v4.py --phase C1 C3 --smoke --datasets Small_HI --seeds 0 --mega_repo mega_repo_v4
