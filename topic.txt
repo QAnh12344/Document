@@ -1,3 +1,8 @@
+python run_v4.py --phase C4x --datasets Small_HI Small_LI --seeds 0 --train_args "--num_workers 8 --eval_every 2"
+
+
+
+
 # 1. Lấy dữ liệu mới
 git lfs install
 git clone https://github.com/chaos-max/TransXion.git
