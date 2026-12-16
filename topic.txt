@@ -1,3 +1,7 @@
+for p in $(pgrep -f "gfp_v4.py|exstraqt_v4.py"); do taskset -a -cp 0-47 $p >/dev/null; renice -n 19 -p $p >/dev/null; done; echo xong
+
+
+
 # ======================= MÁY 1 =======================
 
 # ---- Terminal 1: Medium_HI ----
