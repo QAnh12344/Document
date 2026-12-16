@@ -1,3 +1,53 @@
+# ======================= MÁY 1 =======================
+
+# ---- Terminal 1: Medium_HI chính (C1 3 seed, C2, C4) ----
+export OMP_NUM_THREADS=6; T="--num_workers 10 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 10"
+python run_v4.py --phase C1 C2 C4 --datasets Medium_HI --skip_kinds trees --parallel 6 $M --train_args "$T"
+
+# ---- Terminal 2: Medium_HI ablation (C3, C4m, 1 seed) ----
+export OMP_NUM_THREADS=6; T="--num_workers 10 --eval_every 2"
+python run_v4.py --phase C3 C4m --datasets Medium_HI --seeds 0 --parallel 3 --train_args "$T"
+
+# ---- Terminal 3: Small_HI → LOO ----
+export OMP_NUM_THREADS=6; T="--num_workers 10 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 10"
+python run_v4.py --phase C1 C2 C3 C4 C5 --datasets Small_HI --skip_kinds trees --parallel 4 $M --train_args "$T" && \
+python run_v4.py --phase C4x --datasets Small_HI --seeds 0 --parallel 4 --train_args "$T"
+
+# ---- Terminal 4: GFP + ExSTraQt (khoá 48 nhân, không giành CPU của GNN) ----
+taskset -c 0-47 python run_v4.py --phase C1 --datasets Small_HI Small_LI Medium_HI Medium_LI --kinds trees --tree_threads 48
+
+
+# ======================= MÁY 2 =======================
+
+# ---- Terminal 1: Medium_LI chính (C1 3 seed, C2, C4) ----
+export OMP_NUM_THREADS=6; T="--num_workers 10 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 10"
+python run_v4.py --phase C1 C2 C4 --datasets Medium_LI --skip_kinds trees --parallel 6 $M --train_args "$T"
+
+# ---- Terminal 2: Medium_LI ablation (C3, C4m, 1 seed) ----
+export OMP_NUM_THREADS=6; T="--num_workers 10 --eval_every 2"
+python run_v4.py --phase C3 C4m --datasets Medium_LI --seeds 0 --parallel 3 --train_args "$T"
+
+# ---- Terminal 3: Small_LI → TransXion → LOO ----
+export OMP_NUM_THREADS=6; T="--num_workers 10 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 10"
+python run_v4.py --phase C1 C2 C3 C4 --datasets Small_LI --skip_kinds trees --parallel 4 $M --train_args "$T" && \
+python run_v4.py --phase C6 --datasets TransXion --parallel 4 $M --train_args "$T" && \
+python run_v4.py --phase C4x --datasets Small_LI --seeds 0 --parallel 4 --train_args "$T"
+
+
+# ============ KIỂM TRA (sau ~20 phút) ============
+nvidia-smi dmon -s um -c 5; free -g; uptime
+
+
+# ============ KHI CẢ 2 MÁY XONG ============
+# Trên MÁY 2 (sửa user@may1:/duong/dan cho đúng):
+rsync -av runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4 user@may1:/duong/dan/
+# Trên MÁY 1:
+python run_v4.py --phase C7
+
+
+
+
+
 # ===== BƯỚC 0 (cả 2 máy): chép đè run_v4.py mới nhất, rồi mới chạy các lệnh dưới =====
 
 # ======================= MÁY 1 =======================
