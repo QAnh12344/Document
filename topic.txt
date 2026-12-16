@@ -1,3 +1,12 @@
+git clone https://github.com/hcagri/MEGA-GNN-TMLR mega_repo
+git -C mega_repo checkout 770a8919cc64a19fdf4a4de470f3176d6a62ccbc
+(cd mega_repo/MegaGNN/cpp && python setup.py build_ext --inplace)
+bash apply_mega_patch_v4.sh mega_repo
+
+grep -c "PairCtx" mega_repo/MegaGNN/train/custom_train.py     # phải > 0
+python mega_v4.py --datasets Small_HI --models MEGA-PNA --pdc none --seeds 0 --dry_run
+
+
 python analyze_v4.py table --runs runs_v5 --datasets Medium_HI Medium_LI --exps pna pna_dev
 
 
