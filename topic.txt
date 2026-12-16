@@ -1,3 +1,6 @@
+python analyze_v4.py table --runs runs_v5 --datasets Medium_HI Medium_LI --exps pna pna_dev
+
+
 python run_v4.py --phase C0 --datasets Small_HI
 python run_v4.py --phase C1 C3 --smoke --datasets Small_HI --seeds 0
 
