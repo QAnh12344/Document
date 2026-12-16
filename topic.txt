@@ -1,3 +1,37 @@
+# ===== GPU 0 =====
+# Terminal 1: Medium_HI chính
+CUDA_VISIBLE_DEVICES=0 python run_v4.py --phase C1 --datasets Medium_HI --seeds 0 $M --train_args "$T" && \
+CUDA_VISIBLE_DEVICES=0 python run_v4.py --phase C1 C4 --datasets Medium_HI $M --train_args "$T"
+
+# Terminal 2: Medium_HI ablation
+CUDA_VISIBLE_DEVICES=0 python run_v4.py --phase C2 --datasets Medium_HI $M --train_args "$T" && \
+CUDA_VISIBLE_DEVICES=0 python run_v4.py --phase C3 C4m --datasets Medium_HI --seeds 0 --train_args "$T"
+
+# Terminal 3: Small_HI
+CUDA_VISIBLE_DEVICES=0 python run_v4.py --phase C1 C2 C3 C4 C5 --datasets Small_HI $M --train_args "$T"
+
+# ===== GPU 1 =====
+# Terminal 4: Medium_LI chính
+CUDA_VISIBLE_DEVICES=1 python run_v4.py --phase C1 --datasets Medium_LI --seeds 0 $M --train_args "$T" && \
+CUDA_VISIBLE_DEVICES=1 python run_v4.py --phase C1 C4 --datasets Medium_LI $M --train_args "$T"
+
+# Terminal 5: Medium_LI ablation
+CUDA_VISIBLE_DEVICES=1 python run_v4.py --phase C2 --datasets Medium_LI $M --train_args "$T" && \
+CUDA_VISIBLE_DEVICES=1 python run_v4.py --phase C3 C4m --datasets Medium_LI --seeds 0 --train_args "$T"
+
+# Terminal 6: Small_LI → TransXion → LOO
+CUDA_VISIBLE_DEVICES=1 python run_v4.py --phase C1 C2 C3 C4 --datasets Small_LI $M --train_args "$T" && \
+CUDA_VISIBLE_DEVICES=1 python run_v4.py --phase C6 --datasets TransXion $M --train_args "$T" && \
+CUDA_VISIBLE_DEVICES=1 python run_v4.py --phase C4x --datasets Small_HI Small_LI --seeds 0 --train_args "$T"
+
+# Terminal 7: GFP + ExSTraQt (chạy chủ yếu trên CPU)
+CUDA_VISIBLE_DEVICES=1 python run_v4.py --phase C1 --datasets Small_HI Small_LI Medium_HI Medium_LI --kinds trees
+
+
+
+
+
+
 git clone https://github.com/hcagri/MEGA-GNN-TMLR mega_repo
 git -C mega_repo checkout 770a8919cc64a19fdf4a4de470f3176d6a62ccbc
 (cd mega_repo/MegaGNN/cpp && python setup.py build_ext --inplace)
