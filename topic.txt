@@ -1,3 +1,11 @@
+tmux attach -t t3     # Ctrl+C để dừng, rồi dán:
+export OMP_NUM_THREADS=4; T="--num_workers 6 --prefetch 2 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 6"; G="--stagger 180 --min_free_gb 50 --min_free_gpu_gb 60"
+python run_v5.py --phase C1 C2 C3 C4 C5 --datasets Small_HI --skip_kinds trees --parallel 4 $G $M --train_args "$T" && \
+python run_v5.py --phase C4x --datasets Small_HI --seeds 0 --parallel 4 $G --train_args "$T"
+
+
+
+
 # Cách dùng tmux: tmux new -s t1  -> dán lệnh -> Ctrl+b rồi d để thoát ra (vẫn chạy)
 #                 xem lại: tmux attach -t t1 ;  liệt kê: tmux ls
 # Chung: chỉ khởi động run mới khi RAM trống >= 80 GB, GPU trống >= 60 GB, cách nhau 3 phút
