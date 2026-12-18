@@ -1,3 +1,13 @@
+sudo dmesg -T | grep -i -E "killed process|out of memory" | tail -5   # có dòng nào => bị OOM RAM
+uptime                                                                # thời gian bật máy ngắn => máy đã khởi động lại
+ls runs_v5/results | grep -E "Medium_HI|Small_HI" | wc -l             # số run đã xong
+ls runs_mega_v4/preds/*.done 2>/dev/null | wc -l                      # số run MEGA đã xong
+
+
+
+
+
+
 # ======================= MÁY 1 =======================
 
 # ---- Terminal 1: Medium_HI chính (C1 3 seed, C2, C4) ----
