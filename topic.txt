@@ -1,3 +1,11 @@
+cat /sys/fs/cgroup/memory.events 2>/dev/null || cat /sys/fs/cgroup/memory/memory.oom_control   # xem số lần bị OOM
+cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes  # giới hạn RAM thật
+free -g
+uptime
+
+
+
+
 sudo dmesg -T | grep -i -E "killed process|out of memory" | tail -5   # có dòng nào => bị OOM RAM
 uptime                                                                # thời gian bật máy ngắn => máy đã khởi động lại
 ls runs_v5/results | grep -E "Medium_HI|Small_HI" | wc -l             # số run đã xong
