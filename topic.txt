@@ -1,6 +1,31 @@
 # Cách dùng tmux: tmux new -s t1  -> dán lệnh -> Ctrl+b rồi d để thoát ra (vẫn chạy)
 #                 xem lại: tmux attach -t t1 ;  liệt kê: tmux ls
 # Chung: chỉ khởi động run mới khi RAM trống >= 80 GB, GPU trống >= 60 GB, cách nhau 3 phút
+# Trước khi chạy: tắt các tmux cũ (tmux kill-session -t <tên>), run đã xong vẫn được giữ
+
+# ---- tmux new -s t1 : Medium_HI chính (4 run cùng lúc) ----
+export OMP_NUM_THREADS=4; T="--num_workers 8 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 8"; G="--stagger 180 --min_free_gb 80 --min_free_gpu_gb 60"
+python run_v5.py --phase C1 C2 C4 --datasets Medium_HI --skip_kinds trees --parallel 4 $G $M --train_args "$T"
+
+# ---- tmux new -s t2 : Medium_HI ablation (2 run cùng lúc) ----
+export OMP_NUM_THREADS=4; T="--num_workers 8 --eval_every 2"; G="--stagger 180 --min_free_gb 80 --min_free_gpu_gb 60"
+python run_v5.py --phase C3 C4m --datasets Medium_HI --seeds 0 --parallel 2 $G --train_args "$T"
+
+# ---- tmux new -s t3 : Small_HI -> LOO (4 run cùng lúc) ----
+export OMP_NUM_THREADS=4; T="--num_workers 8 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 8"; G="--stagger 180 --min_free_gb 80 --min_free_gpu_gb 60"
+python run_v5.py --phase C1 C2 C3 C4 C5 --datasets Small_HI --skip_kinds trees --parallel 4 $G $M --train_args "$T" && \
+python run_v5.py --phase C4x --datasets Small_HI --seeds 0 --parallel 4 $G --train_args "$T"
+
+# ---- tmux new -s t4 : GFP + ExSTraQt (32 nhân) ----
+taskset -c 0-31 python run_v5.py --phase C1 --datasets Small_HI Small_LI Medium_HI Medium_LI --kinds trees --tree_threads 32
+
+
+
+
+
+# Cách dùng tmux: tmux new -s t1  -> dán lệnh -> Ctrl+b rồi d để thoát ra (vẫn chạy)
+#                 xem lại: tmux attach -t t1 ;  liệt kê: tmux ls
+# Chung: chỉ khởi động run mới khi RAM trống >= 80 GB, GPU trống >= 60 GB, cách nhau 3 phút
 
 # ---- tmux new -s t1 : Medium_HI chính (2 run cùng lúc) ----
 export OMP_NUM_THREADS=4; T="--num_workers 8 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 8"; G="--stagger 180 --min_free_gb 80 --min_free_gpu_gb 60"
