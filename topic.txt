@@ -1,3 +1,6 @@
+free -g; cat /sys/fs/cgroup/memory.max 2>/dev/null
+
+
 tmux attach -t t3     # Ctrl+C để dừng, rồi dán:
 export OMP_NUM_THREADS=4; T="--num_workers 6 --prefetch 2 --eval_every 2"; M="--mega_max_epoch 100 --mega_workers 6"; G="--stagger 180 --min_free_gb 50 --min_free_gpu_gb 60"
 python run_v5.py --phase C1 C2 C3 C4 C5 --datasets Small_HI --skip_kinds trees --parallel 4 $G $M --train_args "$T" && \
