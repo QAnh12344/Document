@@ -1,3 +1,13 @@
+for ds in Medium_HI Medium_LI; do
+  size=${ds%_*}; rate=${ds#*_}
+  RAW=""; [ -f data/${rate}-${size}_Trans.csv ] && RAW="--raw_csv data/${rate}-${size}_Trans.csv"
+  python exstraqt_v4.py --csv data/$ds.csv --dataset $ds --pdc none --seeds 0 1 2 \
+    --xgb_device cuda --n_jobs 4 $RAW
+done
+
+
+
+
 #!/usr/bin/env python
 """
 gfp_v4.py - GFP + XGBoost baseline (Blanusa et al., ICAIF 2024, "Graph Feature Preprocessor") on OUR protocol,
