@@ -1,3 +1,11 @@
+# Máy 1
+python skip_v6.py --machine 1 --apply --medium_baseline_seeds 2
+# Máy 2
+python skip_v6.py --machine 2 --apply --medium_baseline_seeds 2
+
+
+
+
 for ds in Medium_HI Medium_LI; do
   size=${ds%_*}; rate=${ds#*_}
   RAW=""; [ -f data/${rate}-${size}_Trans.csv ] && RAW="--raw_csv data/${rate}-${size}_Trans.csv"
