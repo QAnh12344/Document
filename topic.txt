@@ -1,3 +1,14 @@
+R="--runs runs_v3 runs_exstraqt runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4"
+python analyze_v4.py table $R --datasets Small_HI Small_LI Medium_HI Medium_LI TransXion \
+  --exps pna pna_dev salt MEGA-PNA Multi-FraudGT GFP-XGB exstraqt MEGA-PNA_pdc --tag C1_main
+python analyze_v4.py table $R --datasets Small_HI Small_LI Medium_HI Medium_LI \
+  --exps pna pna_dev pbcc_inbatch pbcc_dev --tag C3_input_vs_gate
+python analyze_v4.py strata --by history $R --datasets Small_HI Small_LI Medium_HI Medium_LI \
+  --exps pna pna_dev salt MEGA-PNA MEGA-PNA_pdc --metrics ap f1_tuned f1
+zip -r analysis_may1.zip analysis_v4/      # máy 2: analysis_may2.zip
+
+
+
 free -g; cat /sys/fs/cgroup/memory.max 2>/dev/null
 
 
