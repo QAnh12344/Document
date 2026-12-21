@@ -1,3 +1,49 @@
+# ======================= MÁY 1 =======================
+# (chép run_v6.py và skip_v6.py vào thư mục code trước)
+
+# ---- Terminal mới trên máy 1 ----
+python skip_v6.py --machine 1 --apply --medium_seeds 1    # bỏ seed phụ, Medium 1 seed
+export OMP_NUM_THREADS=4; T="--num_workers 6 --prefetch 2 --eval_every 2"; G="--stagger 180 --min_free_gb 40 --min_free_gpu_gb 60"
+python run_v6.py --phase C3f --datasets Small_HI Medium_HI --seeds 0 --parallel 2 $G --train_args "$T"
+
+
+# ======================= MÁY 2 =======================
+# (chép run_v6.py và skip_v6.py vào thư mục code trước)
+
+# ---- Terminal mới trên máy 2 ----
+grep -c finished_now run_v4.py                            # ra 0 thì báo mình
+python skip_v6.py --machine 2 --apply --medium_seeds 1
+export OMP_NUM_THREADS=4; T="--num_workers 6 --prefetch 2 --eval_every 2"; G="--stagger 180 --min_free_gb 40 --min_free_gpu_gb 60"
+python run_v6.py --phase C3f --datasets Small_LI Medium_LI --seeds 0 --parallel 2 $G --train_args "$T"
+
+
+# ======================= MÁY 3 =======================
+# (chép gfp_v5.py vào thư mục code; cần có thư mục feats_v4/)
+
+# ---- Sau khi GFP không descriptor xong, dán vào cùng terminal đó ----
+for ds in Small_HI Small_LI Medium_HI Medium_LI; do
+  python gfp_v5.py --csv data/$ds.csv --dataset $ds --pdc dev --seeds 0 --threads 16
+done
+
+
+# ============ XEM TIẾN ĐỘ (terminal khác, máy 1 hoặc máy 2) ============
+for f in logs_v5/*.log; do echo "$(basename $f .log): $(grep -oE 'ep [0-9]+/80' $f | tail -1)"; done
+ls runs_v5/results | wc -l
+
+
+# ============ KHI TẤT CẢ XONG ============
+# Máy 2 và máy 3 gửi kết quả về máy 1 (sửa user@may1:/duong/dan):
+rsync -av runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4 user@may1:/duong/dan/
+# Máy 1:
+python run_v6.py --phase C7
+
+
+
+
+
+
+
+
 # Máy 1
 python skip_v6.py --machine 1 --apply --medium_baseline_seeds 2
 # Máy 2
