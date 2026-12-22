@@ -1,3 +1,85 @@
+# =====================================================================
+# MÁY 1  (đang chạy: t1, t2, t3, terminal C3f -> để nguyên)
+# =====================================================================
+# Bỏ C3f Medium_HI ở đây (máy 4 sẽ làm):
+for e in film_dev pbcc_postln_dev; do f=runs_v5/results/Medium_HI__${e}__s0.json
+  [ -e $f ] || { echo '{"skipped_by_user": true}' > $f; echo "bỏ: $f"; }; done
+pkill -f "dataset Medium_HI --exp film_dev"
+pkill -f "dataset Medium_HI --exp pbcc_postln_dev"
+
+
+# =====================================================================
+# MÁY 2  (đang chạy: các terminal cũ, terminal C3f -> để nguyên)
+# =====================================================================
+# Bỏ C3f Medium_LI ở đây (máy 4 sẽ làm):
+for e in film_dev pbcc_postln_dev; do f=runs_v5/results/Medium_LI__${e}__s0.json
+  [ -e $f ] || { echo '{"skipped_by_user": true}' > $f; echo "bỏ: $f"; }; done
+pkill -f "dataset Medium_LI --exp film_dev"
+pkill -f "dataset Medium_LI --exp pbcc_postln_dev"
+# TransXion chỉ 1 seed:
+for e in pna pna_dev salt; do for s in 1 2; do f=runs_v5/results/TransXion__${e}__s${s}.json
+  [ -e $f ] || echo '{"skipped_by_user": true}' > $f; done; done
+for s in 1 2; do f=runs_mega_v4/preds/TransXion__MEGA-PNA__s${s}.done
+  [ -e $f ] || echo '{"skipped_by_user": true}' > $f; done
+
+# Chép sang MÁY 4 (sửa user@may4:/duong/dan):
+rsync -av *.py config.pt mega_repo user@may4:/duong/dan/
+rsync -av data/TransXion.csv data/Medium_LI.csv user@may4:/duong/dan/data/
+rsync -av feats_v4/TransXion_pdc.npz feats_v4/Medium_LI_pdc.npz user@may4:/duong/dan/feats_v4/
+rsync -av cache_v4/ user@may4:/duong/dan/cache_v4/
+rsync -av mega_data_v3/AML/TransXion user@may4:/duong/dan/mega_data_v3/AML/ 2>/dev/null
+
+# Chép từ MÁY 1 sang MÁY 4 (chạy trên máy 1):
+#   rsync -av data/Medium_HI.csv user@may4:/duong/dan/data/
+#   rsync -av feats_v4/Medium_HI_pdc.npz user@may4:/duong/dan/feats_v4/
+#   rsync -av cache_v4/ user@may4:/duong/dan/cache_v4/
+
+
+# =====================================================================
+# MÁY 3  (đang chạy GFP không descriptor -> để xong, rồi chạy tiếp trong cùng terminal)
+# =====================================================================
+for ds in Small_HI Small_LI Medium_HI Medium_LI; do
+  python gfp_v5.py --csv data/$ds.csv --dataset $ds --pdc dev --seeds 0 --threads 16
+done
+
+
+# =====================================================================
+# MÁY 4  (chép thêm gfp_v5.py vào thư mục code; mỗi terminal 1 lệnh)
+# =====================================================================
+python -c "import torch_geometric, snapml, xgboost, igraph, leidenalg; print('ok')"   # kiểm tra thư viện
+
+# Terminal A: Multi-FraudGT trên TransXion (ưu tiên 1)
+python mega_v4.py --datasets TransXion --models Multi-FraudGT --pdc none --seeds 0 --max_epoch 100 --num_workers 6
+
+# Terminal B: GFP+XGBoost trên TransXion (ưu tiên 1)
+python gfp_v5.py --csv data/TransXion.csv --dataset TransXion --pdc none --seeds 0 --threads 16
+
+# Terminal C: ExSTraQt trên TransXion (ưu tiên 1)
+python exstraqt_v4.py --csv data/TransXion.csv --dataset TransXion --pdc none --seeds 0 --xgb_device cuda --n_jobs 16
+
+# Terminal D: C3f Medium (ưu tiên 2: không kịp thì bỏ)
+export OMP_NUM_THREADS=4; T="--num_workers 8 --eval_every 2"; G="--stagger 180 --min_free_gb 40 --min_free_gpu_gb 60"
+python run_v6.py --phase C3f --datasets Medium_HI Medium_LI --seeds 0 --parallel 4 $G --train_args "$T"
+
+# 1–2 tiếng TRƯỚC KHI HẾT HẠN máy 4: gửi kết quả về MÁY 1
+rsync -av runs_v5/ runs_mega_v4/ runs_gfp_v4/ runs_exstraqt_v4/ user@may1:/duong/dan/ --relative
+
+
+# =====================================================================
+# KHI TẤT CẢ XONG
+# =====================================================================
+# Máy 2, máy 3 gửi kết quả về máy 1:
+rsync -av runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4 user@may1:/duong/dan/
+# Máy 1: tạo tất cả bảng + kiểm định
+python run_v6.py --phase C7
+
+
+
+
+
+
+
+
 # ======================= MÁY 1 =======================
 # (chép run_v6.py và skip_v6.py vào thư mục code trước)
 
