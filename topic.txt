@@ -1,4 +1,31 @@
 R="--runs runs_v3 runs_exstraqt runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4"
+D5="--datasets Small_HI Small_LI Medium_HI Medium_LI TransXion"
+D4="--datasets Small_HI Small_LI Medium_HI Medium_LI"
+LOO=$(for d in first_tx n_past z_dev z_vs_last z_new_max z_new_min gap_now gap_dev cur_changed fmt_changed fmt_usual; do printf "pna_dev_loo_%s " $d; done)
+
+# Bảng 1 – So với SOTA, cùng protocol (R1.4, R2.2)
+python analyze_v4.py table $R $D5 --exps pna pna_dev salt MEGA-PNA Multi-FraudGT GFP-XGB exstraqt --tag P1_main
+# Bảng 1b – Chọn ngưỡng / alert budget / calibration (R1.5)
+python analyze_v4.py table $R $D5 --exps pna pna_dev salt MEGA-PNA Multi-FraudGT --tag P1b_budget --metrics prec_at_0.0005 rec_at_0.0005 prec_at_0.001
+# Bảng 2 – Gắn descriptor vào MEGA-PNA (R2.1, tính mới)
+python analyze_v4.py table $R $D4 --exps MEGA-PNA MEGA-PNA_pdc --tag P2_plugin
+# Bảng 3 – Input / gate / gate sau LN / FiLM (R1.2)
+python analyze_v4.py table $R $D4 --exps pna pna_dev pbcc_inbatch pbcc_dev pbcc_postln_dev film_dev --tag P3_input_vs_gate
+# Bảng 4 – Lợi ích theo lịch sử cặp (R1.3)
+python analyze_v4.py strata --by history $R $D5 --exps pna pna_dev salt MEGA-PNA --metrics ap f1_tuned
+# Bảng 5 – Descriptor nào quan trọng: bỏ nhóm, LOO, permutation (R1.3, R1.5, R2.3)
+python analyze_v4.py table $R --datasets Small_HI Medium_HI Medium_LI --exps pna_dev pna_dev_no_amount pna_dev_no_time pna_dev_no_fmtcur --tag P5_groups
+python analyze_v4.py table $R --datasets Small_HI Small_LI --exps pna_dev $LOO --tag P5_loo
+python analyze_v4.py perm $R $D4 --exps pna_dev
+# Bảng 6 – Kiểm tra rò rỉ (R1.1, R2.4)
+python analyze_v4.py table $R --datasets Small_HI --exps pna pna_dev pna@past pna_dev@past --tag P6_past_only
+python analyze_v4.py sampling $R --datasets Small_HI --exps pna_dev pbcc_inbatch
+
+
+
+
+
+R="--runs runs_v3 runs_exstraqt runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4"
 D="--datasets Small_HI Small_LI Medium_HI Medium_LI TransXion"
 
 # Bảng 1: so với SOTA
