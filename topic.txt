@@ -1,3 +1,21 @@
+R="--runs runs_v3 runs_exstraqt runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4"
+D="--datasets Small_HI Small_LI Medium_HI Medium_LI TransXion"
+
+# Bảng 1: so với SOTA
+python analyze_v4.py table $R $D --exps pna pna_dev salt MEGA-PNA Multi-FraudGT GFP-XGB exstraqt --tag C1_main
+# Bảng 2: gắn descriptor vào MEGA-PNA
+python analyze_v4.py table $R $D --exps MEGA-PNA MEGA-PNA_pdc --tag C2_plugin
+# Bảng 3: input / gate / FiLM
+python analyze_v4.py table $R $D --exps pna pna_dev pbcc_inbatch pbcc_dev pbcc_postln_dev film_dev --tag C3_input_vs_gate
+# Descriptor cho mô hình cây
+python analyze_v4.py table $R $D --exps GFP-XGB GFP-XGB_pdc --tag C3_trees_with_descriptors
+# Bảng 4: theo lịch sử cặp
+python analyze_v4.py strata --by history $R $D --exps pna pna_dev salt MEGA-PNA --metrics ap f1_tuned f1
+
+
+
+
+
 # =====================================================================
 # MÁY 1  (đang chạy: t1, t2, t3, terminal C3f -> để nguyên)
 # =====================================================================
