@@ -1,3 +1,11 @@
+R="--runs runs_v3 runs_exstraqt runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4"
+python analyze_v4.py perm $R --datasets Small_HI Small_LI Medium_HI Medium_LI --exps pna_dev
+python analyze_v4.py sampling $R --datasets Small_HI --exps pna_dev pbcc_inbatch
+
+
+
+
+
 #!/usr/bin/env python
 """
 analyze_v4.py - ONE evaluation protocol for every method, computed from saved per-transaction predictions.
