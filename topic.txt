@@ -1,3 +1,17 @@
+# MÁY 2 – Terminal A (khoảng 1–1,5 tiếng)
+for c in perm sampling; do
+  python posthoc_v4.py $c --csv data/TransXion.csv --dataset TransXion --exp pna_dev --seed 0 \
+    --runs runs_v5 --cache_dir cache_v4 --old_cache cache cache_v3
+done
+
+# MÁY 2 – Terminal B (khoảng 3–5 tiếng): chỉ train past-only, bỏ sampling
+export OMP_NUM_THREADS=4; T="--num_workers 6 --prefetch 2 --eval_every 2"; G="--stagger 120 --min_free_gb 40 --min_free_gpu_gb 60"
+python run_v7.py --phase C5x --datasets Small_LI --seeds 0 --kinds train --parallel 2 $G --train_args "$T"
+
+
+
+
+
 R="--runs runs_v3 runs_exstraqt runs_v5 runs_mega_v4 runs_gfp_v4 runs_exstraqt_v4"
 python analyze_v4.py perm $R --datasets Small_HI Small_LI Medium_HI Medium_LI --exps pna_dev
 python analyze_v4.py sampling $R --datasets Small_HI --exps pna_dev pbcc_inbatch
